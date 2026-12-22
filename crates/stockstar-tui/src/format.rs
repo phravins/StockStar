@@ -16,7 +16,7 @@ pub fn amount(figure: &Figure) -> String {
 }
 
 /// Two decimals with Indian digit groups, for example 3,32,861.00.
-fn group_indian(value: Decimal) -> String {
+pub fn group_indian(value: Decimal) -> String {
     let rounded = value.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
     let text = format!("{:.2}", rounded.abs());
     let (whole, fraction) = text.split_once('.').unwrap_or((&text, "00"));
@@ -36,7 +36,7 @@ fn group_indian(value: Decimal) -> String {
 }
 
 pub fn period_title(period: &Period) -> String {
-    let end = period.end().format("%-d %b %Y");
+    let end = period.end().strftime("%-d %b %Y");
     let length = match period.length() {
         None => return format!("At {end}"),
         Some(PeriodLength::Quarter) => "Quarter",

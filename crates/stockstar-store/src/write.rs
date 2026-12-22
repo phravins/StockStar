@@ -1,4 +1,4 @@
-use chrono::SecondsFormat;
+use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use stockstar_core::{FilingRecord, Isin, IsinOrigin};
 
@@ -49,7 +49,11 @@ impl Store {
             });
         }
         if let Some(found) = &existing {
-            remove(&tx, found)?;
+            // The filing, its figures and its held facts go with the file.
+            tx.execute(
+                "DELETE FROM source_file WHERE id = ?1",
+                [found.source_file_id],
+            )?;
         }
         refuse_symbol_clash(&tx, filing)?;
 
@@ -65,6 +69,9 @@ impl Store {
         };
         let filing_id = insert(&tx, filing, &period_end, version)?;
         refresh_company(&tx, filing, filing_id)?;
+        if let Some(found) = &existing {
+            remove_if_unused(&tx, &found.isin)?;
+        }
         tx.commit()?;
         Ok(match existing {
             Some(_) => Saved::Replaced { version },
@@ -89,16 +96,14 @@ fn find_by_hash(tx: &Transaction, sha256: &str) -> Result<Option<Existing>, Stor
     Ok(found.optional()?)
 }
 
-fn remove(tx: &Transaction, existing: &Existing) -> Result<(), StoreError> {
-    // The filing, its figures and its held facts go with the source file.
-    tx.execute(
-        "DELETE FROM source_file WHERE id = ?1",
-        [existing.source_file_id],
-    )?;
+/// Removes a company that no filing refers to any more, with its prices. This
+/// runs after the new filing is stored, so that reading a company's only file
+/// again does not cost it its price history.
+fn remove_if_unused(tx: &Transaction, isin: &Isin) -> Result<(), StoreError> {
     tx.execute(
         "DELETE FROM company WHERE isin = ?1
          AND NOT EXISTS (SELECT 1 FROM filing WHERE filing.isin = company.isin)",
-        [existing.isin.as_str()],
+        [isin.as_str()],
     )?;
     Ok(())
 }
@@ -110,7 +115,10 @@ fn refuse_symbol_clash(tx: &Transaction, filing: &FilingRecord) -> Result<(), St
         return Ok(());
     };
     let known: Vec<Isin> = tx
-        .prepare_cached("SELECT isin FROM company WHERE symbol = ?1")?
+        .prepare_cached(
+            "SELECT isin FROM company c WHERE symbol = ?1
+             AND EXISTS (SELECT 1 FROM filing f WHERE f.isin = c.isin)",
+        )?
         .query_map([symbol], |row| parsed(row, 0))?
         .collect::<Result<_, _>>()?;
     match known.first() {
@@ -149,7 +157,7 @@ fn insert(
             source.file_name,
             source.sha256,
             i64::try_from(source.byte_len).unwrap_or(i64::MAX),
-            source.fetched_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            instant(source.fetched_at),
         ],
     )?;
     let source_file_id = tx.last_insert_rowid();
@@ -178,7 +186,10 @@ fn insert(
             filing.period.start().map(|d| d.to_string()),
             period_end,
             filing.filed.date.to_string(),
-            filing.filed.time.map(|t| t.format("%H:%M:%S").to_string()),
+            filing
+                .filed
+                .time
+                .map(|t| t.strftime("%H:%M:%S").to_string()),
             filing.filed.origin.code(),
             version,
         ],
@@ -240,4 +251,10 @@ fn refresh_company(
         )?;
     }
     Ok(())
+}
+
+/// Whole seconds in UTC, because a varying number of decimals would break text
+/// ordering.
+pub(crate) fn instant(at: Timestamp) -> String {
+    at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }

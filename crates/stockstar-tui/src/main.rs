@@ -3,18 +3,24 @@
 
 mod commands;
 mod format;
+mod sync;
+
+#[cfg(test)]
+#[path = "../../stockstar-sources/tests/support/fake_server.rs"]
+mod fake_server;
 
 use std::{
+    future::Future,
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
 };
 
 use anyhow::{Context, Result};
-use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
-use stockstar_core::{Basis, Isin};
-use stockstar_sources::india::ResultsForm;
+use jiff::{Timestamp, civil::Date};
+use stockstar_core::{Basis, Isin, parse_date};
+use stockstar_sources::{india::ResultsForm, upstox::Upstox};
 use stockstar_store::Store;
 
 /// Rates listed companies using only data whose source can be traced.
@@ -53,13 +59,29 @@ enum Command {
         #[arg(long)]
         basis: Option<Basis>,
         /// Use only filings made on or before this date
-        #[arg(long, value_name = "YYYY-MM-DD")]
-        as_of: Option<NaiveDate>,
+        #[arg(long, value_name = "YYYY-MM-DD", value_parser = date)]
+        as_of: Option<Date>,
     },
     /// List a company's filings, their versions and any figures held back
     Filings {
         /// ISIN or symbol
         company: String,
+    },
+    /// Fetch the daily prices that are missing, from Upstox
+    Fetch {
+        /// ISINs or symbols [default: every stored company]
+        companies: Vec<String>,
+        /// Go back to this date [default: 10 years on the first fetch]
+        #[arg(long, value_name = "YYYY-MM-DD", value_parser = date)]
+        from: Option<Date>,
+    },
+    /// Show a company's stored daily prices
+    Prices {
+        /// ISIN or symbol
+        company: String,
+        /// How many of the latest days to show
+        #[arg(long, default_value_t = 10)]
+        days: u32,
     },
     /// Compare stored figures with published ones that you typed into TOML files
     Verify {
@@ -76,8 +98,8 @@ struct ImportArgs {
     #[arg(long)]
     isin: Option<Isin>,
     /// The day the result was filed, needed when the file name does not show it
-    #[arg(long, value_name = "YYYY-MM-DD")]
-    filed: Option<NaiveDate>,
+    #[arg(long, value_name = "YYYY-MM-DD", value_parser = date)]
+    filed: Option<Date>,
     /// The layout, if it is detected wrongly: ind-as, nbfc, banking or non-ind-as
     #[arg(long)]
     form: Option<ResultsForm>,
@@ -86,7 +108,12 @@ struct ImportArgs {
     replace: bool,
 }
 
+fn date(raw: &str) -> Result<Date, &'static str> {
+    parse_date(raw).ok_or("write the date as YYYY-MM-DD")
+}
+
 /// Whether everything that was asked for worked out.
+#[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Good,
     Problems,
@@ -131,8 +158,26 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<Outcome> {
             as_of,
         } => commands::show::figures(&open_store(db)?, &company, basis, as_of, out),
         Command::Filings { company } => commands::show::filings(&open_store(db)?, &company, out),
+        Command::Fetch { companies, from } => {
+            let (mut store, upstox, now) = (open_store(db)?, Upstox::new()?, Timestamp::now());
+            wait(commands::prices::fetch(
+                &mut store, upstox, &companies, from, now, out,
+            ))
+        }
+        Command::Prices { company, days } => {
+            commands::prices::show(&open_store(db)?, &company, days, Timestamp::now(), out)
+        }
         Command::Verify { files } => commands::verify::run(&open_store(db)?, &files, out),
     }
+}
+
+/// Runs a command that uses the network. One thread is enough, because the
+/// work is waiting.
+fn wait(work: impl Future<Output = Result<Outcome>>) -> Result<Outcome> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(work)
 }
 
 fn open_store(path: Option<PathBuf>) -> Result<Store> {

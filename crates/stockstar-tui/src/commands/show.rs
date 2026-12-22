@@ -1,7 +1,7 @@
 use std::io::Write;
 
 use anyhow::{Result, bail};
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use stockstar_core::Basis;
 use stockstar_store::{CompanySummary, Store};
 
@@ -36,7 +36,7 @@ pub fn companies(store: &Store, out: &mut impl Write) -> Result<Outcome> {
     Ok(Outcome::Good)
 }
 
-fn find(store: &Store, company: &str) -> Result<CompanySummary> {
+pub(super) fn find(store: &Store, company: &str) -> Result<CompanySummary> {
     let mut found = store.find_companies(company)?;
     match (found.pop(), found.is_empty()) {
         (Some(one), true) => Ok(one),
@@ -49,7 +49,7 @@ fn find(store: &Store, company: &str) -> Result<CompanySummary> {
     }
 }
 
-fn write_heading(company: &CompanySummary, out: &mut impl Write) -> Result<()> {
+pub(super) fn write_heading(company: &CompanySummary, out: &mut impl Write) -> Result<()> {
     let symbol = company.symbol.as_deref().unwrap_or("no symbol");
     writeln!(out, "{} ({symbol}, {})", company.name, company.isin)?;
     Ok(())
@@ -59,7 +59,7 @@ pub fn figures(
     store: &Store,
     company: &str,
     basis: Option<Basis>,
-    as_of: Option<NaiveDate>,
+    as_of: Option<Date>,
     out: &mut impl Write,
 ) -> Result<Outcome> {
     let company = find(store, company)?;
@@ -130,7 +130,7 @@ pub fn filings(store: &Store, company: &str, out: &mut impl Write) -> Result<Out
             out,
             "  SHA-256 {}, imported {}",
             f.sha256,
-            f.fetched_at.format("%Y-%m-%d %H:%M UTC")
+            f.fetched_at.strftime("%Y-%m-%d %H:%M UTC")
         )?;
         for held in &f.held {
             writeln!(

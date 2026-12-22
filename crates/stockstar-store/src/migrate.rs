@@ -3,7 +3,11 @@ use rusqlite::Connection;
 use crate::StoreError;
 
 /// Applied in order. Never edit one that has been released; add another.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_filings.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_filings.sql"),
+    include_str!("../migrations/0002_prices.sql"),
+    include_str!("../migrations/0003_prices_by_isin.sql"),
+];
 
 pub(crate) fn run(db: &mut Connection) -> Result<(), StoreError> {
     // An immediate transaction stops two programs from upgrading at once.

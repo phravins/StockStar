@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use proptest::prelude::*;
 use stockstar_core::{AccountingStandard, Basis, DateOrigin, EntityKind, IsinOrigin, Metric};
 use stockstar_sources::{
@@ -29,11 +29,11 @@ fn value(results: &ResultsFile, metric: Metric, period: &str) -> Option<String> 
     found.map(|f| f.value.to_string())
 }
 
-fn date(raw: &str) -> NaiveDate {
+fn date(raw: &str) -> Date {
     raw.parse().unwrap()
 }
 
-fn now() -> DateTime<Utc> {
+fn now() -> Timestamp {
     "2026-12-22T10:00:00Z".parse().unwrap()
 }
 

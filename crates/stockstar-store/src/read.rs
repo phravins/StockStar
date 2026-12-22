@@ -1,6 +1,9 @@
 use std::{cmp::Reverse, error::Error, str::FromStr};
 
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use jiff::{
+    Timestamp,
+    civil::{Date, Time},
+};
 use rusqlite::{Row, types::Type};
 use stockstar_core::{
     AccountingStandard, Basis, EntityKind, Figure, FilingDate, HeldFact, Isin, IsinOrigin, Period,
@@ -16,7 +19,7 @@ pub struct CompanySummary {
     pub entity_kind: EntityKind,
     pub filings: u32,
     /// The end of the latest period that any filing covers.
-    pub last_period_end: NaiveDate,
+    pub last_period_end: Date,
 }
 
 /// A figure together with everything needed to trace it.
@@ -29,7 +32,7 @@ pub struct StoredFigure {
     pub version: u32,
     pub file_name: String,
     pub sha256: String,
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +46,7 @@ pub struct StoredFiling {
     pub isin_origin: IsinOrigin,
     pub file_name: String,
     pub sha256: String,
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
     pub figures: u32,
     pub held: Vec<HeldFact>,
 }
@@ -89,7 +92,7 @@ impl Store {
         &self,
         isin: &Isin,
         basis: Basis,
-        as_of: Option<NaiveDate>,
+        as_of: Option<Date>,
     ) -> Result<Vec<StoredFigure>, StoreError> {
         let sql = "
             WITH known AS (
@@ -219,7 +222,7 @@ where
 
 /// Reads a start column and the end column after it.
 fn period(row: &Row, start: usize) -> rusqlite::Result<Period> {
-    let end: NaiveDate = parsed(row, start + 1)?;
+    let end: Date = parsed(row, start + 1)?;
     match parsed_or_null(row, start)? {
         None => Ok(Period::Instant(end)),
         Some(first) => Period::duration(first, end).map_err(|e| conversion_error(start, e)),
@@ -230,7 +233,7 @@ fn period(row: &Row, start: usize) -> rusqlite::Result<Period> {
 fn filing_date(row: &Row, date: usize) -> rusqlite::Result<FilingDate> {
     Ok(FilingDate {
         date: parsed(row, date)?,
-        time: parsed_or_null::<NaiveTime>(row, date + 1)?,
+        time: parsed_or_null::<Time>(row, date + 1)?,
         origin: parsed(row, date + 2)?,
     })
 }

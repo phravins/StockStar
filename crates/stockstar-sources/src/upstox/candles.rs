@@ -1,0 +1,143 @@
+use jiff::civil::Date;
+use rust_decimal::Decimal;
+use serde::{Deserialize, de::IgnoredAny};
+use serde_json::value::RawValue;
+use stockstar_core::{DailyBar, HeldBar, parse_date};
+
+use super::UpstoxError;
+
+#[derive(Deserialize)]
+pub(super) struct Candles<'a> {
+    #[serde(borrow)]
+    candles: Vec<Candle<'a>>,
+}
+
+/// Time, open, high, low, close, volume and open interest. Prices stay as the
+/// text that Upstox sent, so they never pass through a floating point number.
+#[derive(Deserialize)]
+struct Candle<'a>(
+    &'a str,
+    #[serde(borrow)] &'a RawValue,
+    #[serde(borrow)] &'a RawValue,
+    #[serde(borrow)] &'a RawValue,
+    #[serde(borrow)] &'a RawValue,
+    u64,
+    IgnoredAny,
+);
+
+impl Candles<'_> {
+    /// Gives the days oldest first, after checking that they are the ones asked
+    /// for, without repeats. Days with impossible prices are set aside.
+    pub(super) fn into_bars(
+        self,
+        first: Date,
+        last: Date,
+    ) -> Result<(Vec<DailyBar>, Vec<HeldBar>), UpstoxError> {
+        let days = self.candles.into_iter().map(Candle::into_bar);
+        let mut days = days.collect::<Result<Vec<_>, _>>()?;
+        // Upstox sends the newest day first.
+        days.sort_by_key(|bar| bar.day);
+        if let Some(pair) = days.windows(2).find(|pair| pair[0].day == pair[1].day) {
+            return Err(bad(format!("{} is repeated", pair[0].day)));
+        }
+        if let Some(bar) = days.iter().find(|bar| bar.day < first || bar.day > last) {
+            return Err(bad(format!("{} is outside {first} to {last}", bar.day)));
+        }
+        let mut bars = Vec::with_capacity(days.len());
+        let mut held = Vec::new();
+        for bar in days {
+            match bar.problem() {
+                None => bars.push(bar),
+                Some(reason) => held.push(HeldBar {
+                    day: bar.day,
+                    reason: reason.to_owned(),
+                }),
+            }
+        }
+        Ok((bars, held))
+    }
+}
+
+impl Candle<'_> {
+    fn into_bar(self) -> Result<DailyBar, UpstoxError> {
+        let Self(time, open, high, low, close, volume, _) = self;
+        // A daily candle is stamped with midnight in India.
+        let day = time
+            .strip_suffix("T00:00:00+05:30")
+            .and_then(parse_date)
+            .ok_or_else(|| bad("a daily price has an unexpected time".to_owned()))?;
+        let price = |raw: &RawValue| {
+            Decimal::from_str_exact(raw.get())
+                .map(|price| price.normalize())
+                .map_err(|_| bad(format!("a price on {day} is not a plain number")))
+        };
+        Ok(DailyBar {
+            day,
+            open: price(open)?,
+            high: price(high)?,
+            low: price(low)?,
+            close: price(close)?,
+            volume,
+        })
+    }
+}
+
+fn bad(reason: String) -> UpstoxError {
+    UpstoxError::BadResponse(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(candles: &str) -> Result<(Vec<DailyBar>, Vec<HeldBar>), UpstoxError> {
+        let text = format!(r#"{{"candles":[{candles}]}}"#);
+        let parsed: Candles = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+        parsed.into_bars(Date::constant(2025, 4, 1), Date::constant(2025, 4, 30))
+    }
+
+    #[test]
+    fn prices_are_exact_and_oldest_first() {
+        let (bars, held) = read(
+            r#"["2025-04-02T00:00:00+05:30",10,12,9,11,5,0],
+               ["2025-04-01T00:00:00+05:30",1386.4,1388.0,1381.05,1385.10,788,0]"#,
+        )
+        .unwrap();
+        assert_eq!((held.len(), bars.len()), (0, 2));
+        assert_eq!(bars[0].day.to_string(), "2025-04-01");
+        assert_eq!(bars[0].open.to_string(), "1386.4");
+        assert_eq!(bars[0].low.to_string(), "1381.05");
+        assert_eq!(
+            (bars[0].close.to_string().as_str(), bars[0].volume),
+            ("1385.1", 788)
+        );
+    }
+
+    #[test]
+    fn impossible_days_are_held() {
+        let (bars, held) = read(
+            r#"["2025-04-02T00:00:00+05:30",10,12,9,0,5,0],
+               ["2025-04-01T00:00:00+05:30",10,12,9,11,5,0]"#,
+        )
+        .unwrap();
+        assert_eq!((bars.len(), held.len()), (1, 1));
+        assert_eq!(held[0].day.to_string(), "2025-04-02");
+    }
+
+    #[test]
+    fn odd_responses_are_refused() {
+        let good = |day: &str| format!(r#"["{day}T00:00:00+05:30",10,12,9,11,5,0]"#);
+        let cases = [
+            good("2025-05-01"),
+            [good("2025-04-02"), good("2025-04-02")].join(","),
+            r#"["2025-04-01T09:15:00+05:30",10,12,9,11,5,0]"#.to_owned(),
+            r#"["2025-04-01T00:00:00+00:00",10,12,9,11,5,0]"#.to_owned(),
+            r#"["2025-04-01T00:00:00+05:30","10",12,9,11,5,0]"#.to_owned(),
+            r#"["2025-04-01T00:00:00+05:30",null,12,9,11,5,0]"#.to_owned(),
+            r#"["2025-04-01T00:00:00+05:30",10,12,9,11]"#.to_owned(),
+        ];
+        for case in cases {
+            assert!(read(&case).is_err(), "{case}");
+        }
+    }
+}

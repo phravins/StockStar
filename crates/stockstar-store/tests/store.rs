@@ -1,11 +1,12 @@
 #![allow(clippy::unwrap_used)]
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use stockstar_core::{
-    AccountingStandard, Basis, Currency, DateOrigin, EntityKind, Figure, FilingDate, FilingRecord,
-    HeldFact, Isin, IsinOrigin, Metric, SourceKind, SourceRecord,
+    AccountingStandard, Basis, Currency, DailyBar, DateOrigin, EntityKind, Figure, FilingDate,
+    FilingRecord, HeldBar, HeldFact, Isin, IsinOrigin, Metric, PriceFetch, SourceKind,
+    SourceRecord,
 };
-use stockstar_store::{Saved, Store, StoreError};
+use stockstar_store::{PriceUpdate, Saved, Store, StoreError};
 
 const COMPANY: &str = "INE0SYNTH010";
 const OTHER: &str = "INE0OTHER012";
@@ -16,7 +17,7 @@ fn isin(raw: &str) -> Isin {
     raw.parse().unwrap()
 }
 
-fn date(raw: &str) -> NaiveDate {
+fn date(raw: &str) -> Date {
     raw.parse().unwrap()
 }
 
@@ -299,4 +300,129 @@ fn data_survives_reopening_and_newer_databases_are_refused() {
         Store::open(&path),
         Err(StoreError::TooNew { found: 999, .. })
     ));
+}
+
+fn prices(first: &str, last: &str, bars: &[(&str, &str)]) -> PriceUpdate {
+    let bars = bars.iter().map(|(day, close)| {
+        let close = close.parse().unwrap();
+        DailyBar {
+            day: date(day),
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 7,
+        }
+    });
+    PriceUpdate {
+        asked_from: date(first),
+        asked_to: date(last),
+        fetches: vec![PriceFetch {
+            source: SourceKind::UpstoxApi,
+            first_day: date(first),
+            last_day: date(last),
+            sha256: format!("hash of {first}"),
+            byte_len: 10,
+            fetched_at: "2026-12-22T10:00:00Z".parse().unwrap(),
+            bars: bars.collect(),
+            held: Vec::new(),
+        }],
+        replace: false,
+    }
+}
+
+fn store_with_company() -> Store {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .save_filing(&filing("a.xml", Q4, "2025-04-25", &[]), false)
+        .unwrap();
+    store
+}
+
+fn closes(store: &Store) -> Vec<String> {
+    let bars = store.latest_prices(&isin(COMPANY), 100).unwrap();
+    bars.iter()
+        .map(|b| format!("{} {}", b.bar.day, b.bar.close))
+        .collect()
+}
+
+#[test]
+fn prices_add_up_and_keep_their_source() {
+    let mut store = store_with_company();
+    let company = isin(COMPANY);
+    assert_eq!(store.price_history(&company).unwrap(), None);
+
+    let mut first = prices(
+        "2025-04-01",
+        "2025-04-04",
+        &[("2025-04-01", "10.5"), ("2025-04-03", "11")],
+    );
+    let held = HeldBar {
+        day: date("2025-04-02"),
+        reason: "a price is zero or negative".into(),
+    };
+    first.fetches[0].held = vec![held.clone()];
+    store.save_prices(&company, &first).unwrap();
+    // The next request overlaps by one day, which is stored once.
+    let next = prices(
+        "2025-04-03",
+        "2025-04-07",
+        &[("2025-04-03", "11"), ("2025-04-07", "12")],
+    );
+    store.save_prices(&company, &next).unwrap();
+
+    assert_eq!(
+        closes(&store),
+        ["2025-04-01 10.5", "2025-04-03 11", "2025-04-07 12"]
+    );
+    let history = store.price_history(&company).unwrap().unwrap();
+    assert_eq!(
+        (history.asked_from, history.asked_to),
+        (date("2025-04-01"), date("2025-04-07"))
+    );
+    assert_eq!((history.days, history.held), (3, vec![held]));
+    assert_eq!(history.first.unwrap().day, date("2025-04-01"));
+    assert_eq!(history.last.unwrap().day, date("2025-04-07"));
+
+    let bars = store.latest_prices(&company, 2).unwrap();
+    assert_eq!(bars.len(), 2);
+    assert_eq!(
+        (bars[0].source, bars[0].sha256.as_str()),
+        (SourceKind::UpstoxApi, "hash of 2025-04-01")
+    );
+    assert_eq!(bars[1].sha256, "hash of 2025-04-03");
+}
+
+#[test]
+fn replacing_prices_leaves_none_of_the_old_ones() {
+    let mut store = store_with_company();
+    let old = prices(
+        "2025-04-01",
+        "2025-04-04",
+        &[("2025-04-01", "10"), ("2025-04-03", "11")],
+    );
+    store.save_prices(&isin(COMPANY), &old).unwrap();
+    let mut new = prices("2025-04-02", "2025-04-04", &[("2025-04-03", "5.5")]);
+    new.replace = true;
+    store.save_prices(&isin(COMPANY), &new).unwrap();
+    assert_eq!(closes(&store), ["2025-04-03 5.5"]);
+    let history = store.price_history(&isin(COMPANY)).unwrap().unwrap();
+    assert_eq!(history.asked_from, date("2025-04-02"));
+}
+
+#[test]
+fn reading_a_filing_again_keeps_the_prices_unless_the_company_changes() {
+    let mut store = store_with_company();
+    let bars = prices("2025-04-01", "2025-04-04", &[("2025-04-01", "10")]);
+    store.save_prices(&isin(COMPANY), &bars).unwrap();
+
+    let mut again = filing("a.xml", Q4, "2025-04-25", &[]);
+    store.save_filing(&again, true).unwrap();
+    assert_eq!(closes(&store).len(), 1);
+
+    // The file turns out to belong to another company, so this one goes.
+    again.isin = isin(OTHER);
+    store.save_filing(&again, true).unwrap();
+    assert_eq!(store.price_history(&isin(COMPANY)).unwrap(), None);
+    assert!(closes(&store).is_empty());
 }

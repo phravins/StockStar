@@ -16,15 +16,18 @@ stockstar-core.workspace = true
 stockstar-sources.workspace = true
 stockstar-store.workspace = true
 anyhow.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 clap.workspace = true
 directories.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
 
 [lints]
 workspace = true

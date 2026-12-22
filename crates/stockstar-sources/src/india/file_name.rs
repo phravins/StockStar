@@ -1,14 +1,14 @@
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use jiff::civil::{Date, DateTime, Time};
 
 /// Finds the upload time that NSE puts in its file names as DDMMYYYYHHMMSS,
 /// for example `INDAS_100001_200002_15102024070315_WEB.xml`.
-pub(super) fn upload_time(name: &str) -> Option<(NaiveDate, NaiveTime)> {
+pub(super) fn upload_time(name: &str) -> Option<(Date, Time)> {
     let mut found = name
         .split(|c: char| !c.is_ascii_digit())
         .filter(|part| part.len() == 14)
-        .filter_map(|part| NaiveDateTime::parse_from_str(part, "%d%m%Y%H%M%S").ok())
+        .filter_map(|part| DateTime::strptime("%d%m%Y%H%M%S", part).ok())
         // Rules out other long numbers that happen to parse as a date.
-        .filter(|at| (2000..2100).contains(&chrono::Datelike::year(at)));
+        .filter(|at| (2000..2100).contains(&at.year()));
     let first = found.next()?;
     // Two different times would leave it unclear which one is the upload.
     found

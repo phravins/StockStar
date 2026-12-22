@@ -3,6 +3,7 @@
 
 pub mod india;
 mod local_file;
+pub mod upstox;
 pub mod xbrl;
 
 pub use local_file::{LocalFile, LocalFileError, MAX_FILE_BYTES};

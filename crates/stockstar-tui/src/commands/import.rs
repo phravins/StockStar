@@ -1,7 +1,7 @@
 use std::{io::Write, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use chrono::Utc;
+use jiff::Timestamp;
 use stockstar_sources::{LocalFile, india::ResultsFile};
 use stockstar_store::{Saved, Store};
 
@@ -44,7 +44,7 @@ fn import_one(
     let file = LocalFile::read(path).context("cannot use this file")?;
     let results = ResultsFile::parse(&file, args.form)?;
     let (form, warnings) = (results.form, results.warnings.clone());
-    let record = results.into_record(&file, args.isin.clone(), args.filed, Utc::now())?;
+    let record = results.into_record(&file, args.isin.clone(), args.filed, Timestamp::now())?;
 
     match store.save_filing(&record, args.replace)? {
         Saved::AlreadyStored { isin, version } => {
