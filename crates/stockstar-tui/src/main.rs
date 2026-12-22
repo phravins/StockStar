@@ -3,8 +3,15 @@
 
 mod commands;
 mod format;
+mod sync;
+mod vault;
+
+#[cfg(test)]
+#[path = "../../stockstar-sources/tests/support/fake_kite.rs"]
+mod fake_kite;
 
 use std::{
+    future::Future,
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
@@ -12,10 +19,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use jiff::civil::Date;
+use jiff::{Timestamp, civil::Date};
 use stockstar_core::{Basis, Isin, parse_date};
-use stockstar_sources::india::ResultsForm;
+use stockstar_sources::{india::ResultsForm, kite::Kite};
 use stockstar_store::Store;
+use vault::{Keyring, Vault};
 
 /// Rates listed companies using only data whose source can be traced.
 #[derive(Parser)]
@@ -61,6 +69,30 @@ enum Command {
         /// ISIN or symbol
         company: String,
     },
+    /// Log in to Kite Connect, which is needed once a day to fetch prices
+    Login,
+    /// End the Kite login
+    Logout {
+        /// Also remove the API key and secret from your keyring
+        #[arg(long)]
+        forget_app: bool,
+    },
+    /// Fetch the daily prices that are missing from Kite
+    Fetch {
+        /// ISINs or symbols [default: every stored company]
+        companies: Vec<String>,
+        /// Go back to this date [default: 10 years on the first fetch]
+        #[arg(long, value_name = "YYYY-MM-DD", value_parser = date)]
+        from: Option<Date>,
+    },
+    /// Show a company's stored daily prices
+    Prices {
+        /// ISIN or symbol
+        company: String,
+        /// How many of the latest days to show
+        #[arg(long, default_value_t = 10)]
+        days: u32,
+    },
     /// Compare stored figures with published ones that you typed into TOML files
     Verify {
         #[arg(required = true)]
@@ -91,6 +123,7 @@ fn date(raw: &str) -> Result<Date, &'static str> {
 }
 
 /// Whether everything that was asked for worked out.
+#[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Good,
     Problems,
@@ -135,8 +168,46 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<Outcome> {
             as_of,
         } => commands::show::figures(&open_store(db)?, &company, basis, as_of, out),
         Command::Filings { company } => commands::show::filings(&open_store(db)?, &company, out),
+        Command::Login => {
+            let kite = Kite::new()?;
+            let mut terminal = commands::login::Terminal;
+            wait(commands::login::login(
+                &Vault(Keyring::new()),
+                &mut terminal,
+                &kite,
+                out,
+            ))
+        }
+        Command::Logout { forget_app } => {
+            let kite = Kite::new()?;
+            wait(commands::login::logout(
+                &Vault(Keyring::new()),
+                &kite,
+                forget_app,
+                out,
+            ))
+        }
+        Command::Fetch { companies, from } => {
+            let (mut store, kite, now) = (open_store(db)?, Kite::new()?, Timestamp::now());
+            let vault = Vault(Keyring::new());
+            wait(commands::prices::fetch(
+                &mut store, &vault, kite, &companies, from, now, out,
+            ))
+        }
+        Command::Prices { company, days } => {
+            commands::prices::show(&open_store(db)?, &company, days, Timestamp::now(), out)
+        }
         Command::Verify { files } => commands::verify::run(&open_store(db)?, &files, out),
     }
+}
+
+/// Runs a command that uses the network. One thread is enough, because the
+/// work is waiting.
+fn wait(work: impl Future<Output = Result<Outcome>>) -> Result<Outcome> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(work)
 }
 
 fn open_store(path: Option<PathBuf>) -> Result<Store> {

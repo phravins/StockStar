@@ -3,12 +3,14 @@
 
 mod error;
 mod migrate;
+mod prices;
 mod read;
 mod write;
 
 use std::{path::Path, time::Duration};
 
 pub use error::StoreError;
+pub use prices::{PriceHistory, PriceUpdate, StoredBar};
 pub use read::{CompanySummary, StoredFigure, StoredFiling};
 use rusqlite::Connection;
 pub use write::Saved;

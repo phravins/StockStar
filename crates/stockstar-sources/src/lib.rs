@@ -2,6 +2,7 @@
 //! plain `stockstar-core` types; none of them writes to the store.
 
 pub mod india;
+pub mod kite;
 mod local_file;
 pub mod xbrl;
 

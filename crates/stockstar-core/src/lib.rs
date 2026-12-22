@@ -8,6 +8,7 @@ mod filing;
 mod isin;
 mod metric;
 mod period;
+mod price;
 mod text;
 
 pub use date::{from_india_time, parse_date, to_india_time};
@@ -18,4 +19,5 @@ pub use filing::{
 pub use isin::{Isin, IsinError};
 pub use metric::{Metric, MetricKind};
 pub use period::{Period, PeriodError, PeriodLength};
+pub use price::{DailyBar, HeldBar, Instrument, PriceFetch};
 pub use text::clean_text;

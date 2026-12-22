@@ -36,7 +36,7 @@ pub fn companies(store: &Store, out: &mut impl Write) -> Result<Outcome> {
     Ok(Outcome::Good)
 }
 
-fn find(store: &Store, company: &str) -> Result<CompanySummary> {
+pub(super) fn find(store: &Store, company: &str) -> Result<CompanySummary> {
     let mut found = store.find_companies(company)?;
     match (found.pop(), found.is_empty()) {
         (Some(one), true) => Ok(one),
@@ -49,7 +49,7 @@ fn find(store: &Store, company: &str) -> Result<CompanySummary> {
     }
 }
 
-fn write_heading(company: &CompanySummary, out: &mut impl Write) -> Result<()> {
+pub(super) fn write_heading(company: &CompanySummary, out: &mut impl Write) -> Result<()> {
     let symbol = company.symbol.as_deref().unwrap_or("no symbol");
     writeln!(out, "{} ({symbol}, {})", company.name, company.isin)?;
     Ok(())
