@@ -11,9 +11,9 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
-use stockstar_core::{Basis, Isin};
+use jiff::civil::Date;
+use stockstar_core::{Basis, Isin, parse_date};
 use stockstar_sources::india::ResultsForm;
 use stockstar_store::Store;
 
@@ -53,8 +53,8 @@ enum Command {
         #[arg(long)]
         basis: Option<Basis>,
         /// Use only filings made on or before this date
-        #[arg(long, value_name = "YYYY-MM-DD")]
-        as_of: Option<NaiveDate>,
+        #[arg(long, value_name = "YYYY-MM-DD", value_parser = date)]
+        as_of: Option<Date>,
     },
     /// List a company's filings, their versions and any figures held back
     Filings {
@@ -76,14 +76,18 @@ struct ImportArgs {
     #[arg(long)]
     isin: Option<Isin>,
     /// The day the result was filed, needed when the file name does not show it
-    #[arg(long, value_name = "YYYY-MM-DD")]
-    filed: Option<NaiveDate>,
+    #[arg(long, value_name = "YYYY-MM-DD", value_parser = date)]
+    filed: Option<Date>,
     /// The layout, if it is detected wrongly: ind-as, nbfc, banking or non-ind-as
     #[arg(long)]
     form: Option<ResultsForm>,
     /// Read a file again that is already stored, to correct its ISIN or layout
     #[arg(long)]
     replace: bool,
+}
+
+fn date(raw: &str) -> Result<Date, &'static str> {
+    parse_date(raw).ok_or("write the date as YYYY-MM-DD")
 }
 
 /// Whether everything that was asked for worked out.

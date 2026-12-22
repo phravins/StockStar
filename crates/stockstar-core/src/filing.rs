@@ -1,6 +1,9 @@
 use std::{fmt, str::FromStr};
 
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use jiff::{
+    Timestamp,
+    civil::{Date, Time},
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -164,8 +167,8 @@ impl fmt::Display for Currency {
 /// from seeing results before the market did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilingDate {
-    pub date: NaiveDate,
-    pub time: Option<NaiveTime>,
+    pub date: Date,
+    pub time: Option<Time>,
     pub origin: DateOrigin,
 }
 
@@ -177,7 +180,7 @@ pub struct SourceRecord {
     /// SHA-256 of the exact bytes, in lower-case hex.
     pub sha256: String,
     pub byte_len: u64,
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
 }
 
 /// One number from a filing, in full units: rupees, not lakhs or crores.

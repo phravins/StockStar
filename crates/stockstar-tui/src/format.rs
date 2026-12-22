@@ -36,7 +36,7 @@ fn group_indian(value: Decimal) -> String {
 }
 
 pub fn period_title(period: &Period) -> String {
-    let end = period.end().format("%-d %b %Y");
+    let end = period.end().strftime("%-d %b %Y");
     let length = match period.length() {
         None => return format!("At {end}"),
         Some(PeriodLength::Quarter) => "Quarter",

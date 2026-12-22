@@ -1,4 +1,4 @@
-use chrono::SecondsFormat;
+use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use stockstar_core::{FilingRecord, Isin, IsinOrigin};
 
@@ -149,7 +149,7 @@ fn insert(
             source.file_name,
             source.sha256,
             i64::try_from(source.byte_len).unwrap_or(i64::MAX),
-            source.fetched_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            instant(source.fetched_at),
         ],
     )?;
     let source_file_id = tx.last_insert_rowid();
@@ -178,7 +178,10 @@ fn insert(
             filing.period.start().map(|d| d.to_string()),
             period_end,
             filing.filed.date.to_string(),
-            filing.filed.time.map(|t| t.format("%H:%M:%S").to_string()),
+            filing
+                .filed
+                .time
+                .map(|t| t.strftime("%H:%M:%S").to_string()),
             filing.filed.origin.code(),
             version,
         ],
@@ -240,4 +243,10 @@ fn refresh_company(
         )?;
     }
     Ok(())
+}
+
+/// Whole seconds in UTC, because a varying number of decimals would break text
+/// ordering.
+fn instant(at: Timestamp) -> String {
+    at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }

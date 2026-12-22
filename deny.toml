@@ -5,12 +5,6 @@ all-features = true
 
 [advisories]
 yanked = "deny"
-ignore = [
-    # Not a vulnerability: chrono has had no maintainer since September 2026.
-    # The architecture plan names it, so moving to jiff or time is an open
-    # decision. Remove this line once that is settled.
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known flaw; replacement to be decided" },
-]
 
 [licenses]
 allow = [

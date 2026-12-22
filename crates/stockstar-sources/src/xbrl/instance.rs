@@ -3,8 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use chrono::NaiveDate;
-use stockstar_core::{Currency, Period, clean_text};
+use stockstar_core::{Currency, Period, clean_text, parse_date};
 
 use super::tree::{Node, XbrlError, visit_children};
 
@@ -127,10 +126,7 @@ fn read_context(node: &Node) -> Context {
 fn read_period(node: &Node) -> Option<Period> {
     // A date with a time means something different in XBRL (midnight is the end
     // of the day before), so only plain dates are accepted.
-    let date = |name| {
-        let text = node.child(name)?.text.trim();
-        NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()
-    };
+    let date = |name| parse_date(node.child(name)?.text.trim());
     if node.child("instant").is_some() {
         return date("instant").map(Period::Instant);
     }

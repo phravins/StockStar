@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use chrono::{DateTime, Days, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use stockstar_core::{
     Basis, Currency, DateOrigin, Figure, FilingDate, FilingRecord, HeldFact, Isin, IsinError,
-    IsinOrigin, Metric, MetricKind, Period, SourceKind, SourceRecord, clean_text,
+    IsinOrigin, Metric, MetricKind, Period, SourceKind, SourceRecord, clean_text, parse_date,
+    to_india_time,
 };
 use thiserror::Error;
 
@@ -74,9 +75,9 @@ pub enum ImportError {
     #[error("the file name does not show the filing date. Give it with --filed")]
     FilingDateMissing,
     #[error("the filing date {filed} is not after the period it reports on, which ends {end}")]
-    FiledTooEarly { filed: NaiveDate, end: NaiveDate },
+    FiledTooEarly { filed: Date, end: Date },
     #[error("the filing date {0} is in the future")]
-    FiledInFuture(NaiveDate),
+    FiledInFuture(Date),
 }
 
 fn list_found(namespaces: &[String]) -> String {
@@ -156,8 +157,8 @@ impl ResultsFile {
         self,
         file: &LocalFile,
         isin: Option<Isin>,
-        filed: Option<NaiveDate>,
-        fetched_at: DateTime<Utc>,
+        filed: Option<Date>,
+        fetched_at: Timestamp,
     ) -> Result<FilingRecord, ImportError> {
         let (isin, isin_origin) = match (self.isin, isin) {
             (Some(in_file), Some(given)) if in_file != given => {
@@ -185,8 +186,7 @@ impl ResultsFile {
                 end,
             });
         }
-        // India is ahead of UTC, so its date can be one day later.
-        if filed.date > fetched_at.date_naive() + Days::new(1) {
+        if filed.date > to_india_time(fetched_at).date() {
             return Err(ImportError::FiledInFuture(filed.date));
         }
         Ok(FilingRecord {
@@ -308,9 +308,7 @@ fn check_reporting_dates(facts: &CompanyFacts, period: Period, warnings: &mut Ve
         ("DateOfEndOfReportingPeriod", Some(period.end())),
     ];
     for (tag, expected) in stated {
-        let date = facts
-            .first_text(tag)
-            .and_then(|s| s.parse::<NaiveDate>().ok());
+        let date = facts.first_text(tag).and_then(|s| parse_date(&s));
         if let (Some(date), Some(expected)) = (date, expected)
             && date != expected
         {

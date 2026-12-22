@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use stockstar_core::{
     AccountingStandard, Basis, Currency, DateOrigin, EntityKind, Figure, FilingDate, FilingRecord,
     HeldFact, Isin, IsinOrigin, Metric, SourceKind, SourceRecord,
@@ -16,7 +16,7 @@ fn isin(raw: &str) -> Isin {
     raw.parse().unwrap()
 }
 
-fn date(raw: &str) -> NaiveDate {
+fn date(raw: &str) -> Date {
     raw.parse().unwrap()
 }
 

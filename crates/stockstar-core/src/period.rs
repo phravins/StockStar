@@ -1,16 +1,18 @@
 use std::{fmt, str::FromStr};
 
-use chrono::{Days, Months, NaiveDate};
+use jiff::{ToSpan, civil::Date};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::parse_date;
 
 /// The time a figure covers. Balance sheet figures are at one date; income
 /// and cash flow figures run from a first day to a last day, both included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Period {
-    Instant(NaiveDate),
-    Duration { start: NaiveDate, end: NaiveDate },
+    Instant(Date),
+    Duration { start: Date, end: Date },
 }
 
 /// How long a duration is, counted in whole calendar months.
@@ -28,25 +30,25 @@ pub enum PeriodError {
     #[error("write a period as YYYY-MM-DD, or as YYYY-MM-DD..YYYY-MM-DD")]
     Format,
     #[error("the period ends on {end}, before it starts on {start}")]
-    Reversed { start: NaiveDate, end: NaiveDate },
+    Reversed { start: Date, end: Date },
 }
 
 impl Period {
-    pub fn duration(start: NaiveDate, end: NaiveDate) -> Result<Self, PeriodError> {
+    pub fn duration(start: Date, end: Date) -> Result<Self, PeriodError> {
         if end < start {
             return Err(PeriodError::Reversed { start, end });
         }
         Ok(Self::Duration { start, end })
     }
 
-    pub fn start(&self) -> Option<NaiveDate> {
+    pub fn start(&self) -> Option<Date> {
         match *self {
             Self::Instant(_) => None,
             Self::Duration { start, .. } => Some(start),
         }
     }
 
-    pub fn end(&self) -> NaiveDate {
+    pub fn end(&self) -> Date {
         match *self {
             Self::Instant(end) | Self::Duration { end, .. } => end,
         }
@@ -57,9 +59,9 @@ impl Period {
         let Self::Duration { start, end } = *self else {
             return None;
         };
-        let after_end = end.checked_add_days(Days::new(1));
-        let is = |months| {
-            after_end.is_some() && start.checked_add_months(Months::new(months)) == after_end
+        let after_end = end.tomorrow().ok();
+        let is = |months: i32| {
+            after_end.is_some() && start.checked_add(months.months()).ok() == after_end
         };
         Some(if is(3) {
             PeriodLength::Quarter
@@ -88,9 +90,7 @@ impl FromStr for Period {
     type Err = PeriodError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let date = |s: &str| {
-            NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").map_err(|_| PeriodError::Format)
-        };
+        let date = |s: &str| parse_date(s.trim()).ok_or(PeriodError::Format);
         match raw.split_once("..") {
             Some((start, end)) => Self::duration(date(start)?, date(end)?),
             None => Ok(Self::Instant(date(raw)?)),
@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn extreme_dates_do_not_panic() {
-        let period = Period::duration(NaiveDate::MIN, NaiveDate::MAX).unwrap();
+        let period = Period::duration(Date::MIN, Date::MAX).unwrap();
         assert_eq!(period.length(), Some(PeriodLength::Other));
     }
 }
