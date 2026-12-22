@@ -19,5 +19,5 @@ pub use filing::{
 pub use isin::{Isin, IsinError};
 pub use metric::{Metric, MetricKind};
 pub use period::{Period, PeriodError, PeriodLength};
-pub use price::{DailyBar, HeldBar, Instrument, PriceFetch};
+pub use price::{DailyBar, HeldBar, PriceFetch};
 pub use text::clean_text;

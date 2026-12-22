@@ -3,7 +3,7 @@
 use jiff::civil::Date;
 use stockstar_core::{
     AccountingStandard, Basis, Currency, DailyBar, DateOrigin, EntityKind, Figure, FilingDate,
-    FilingRecord, HeldBar, HeldFact, Instrument, Isin, IsinOrigin, Metric, PriceFetch, SourceKind,
+    FilingRecord, HeldBar, HeldFact, Isin, IsinOrigin, Metric, PriceFetch, SourceKind,
     SourceRecord,
 };
 use stockstar_store::{PriceUpdate, Saved, Store, StoreError};
@@ -315,11 +315,10 @@ fn prices(first: &str, last: &str, bars: &[(&str, &str)]) -> PriceUpdate {
         }
     });
     PriceUpdate {
-        symbol: "EXAMPLEIND".into(),
         asked_from: date(first),
         asked_to: date(last),
         fetches: vec![PriceFetch {
-            source: SourceKind::KiteApi,
+            source: SourceKind::UpstoxApi,
             first_day: date(first),
             last_day: date(last),
             sha256: format!("hash of {first}"),
@@ -389,7 +388,7 @@ fn prices_add_up_and_keep_their_source() {
     assert_eq!(bars.len(), 2);
     assert_eq!(
         (bars[0].source, bars[0].sha256.as_str()),
-        (SourceKind::KiteApi, "hash of 2025-04-01")
+        (SourceKind::UpstoxApi, "hash of 2025-04-01")
     );
     assert_eq!(bars[1].sha256, "hash of 2025-04-03");
 }
@@ -426,23 +425,4 @@ fn reading_a_filing_again_keeps_the_prices_unless_the_company_changes() {
     store.save_filing(&again, true).unwrap();
     assert_eq!(store.price_history(&isin(COMPANY)).unwrap(), None);
     assert!(closes(&store).is_empty());
-}
-
-#[test]
-fn a_new_list_of_shares_replaces_the_old_one() {
-    let mut store = Store::open_in_memory().unwrap();
-    assert_eq!(store.instruments_fetched_at().unwrap(), None);
-    let share = |symbol: &str, token| Instrument {
-        symbol: symbol.into(),
-        token,
-        name: "N".into(),
-    };
-    let at = "2026-12-22T10:00:00Z".parse().unwrap();
-    store
-        .replace_instruments(&[share("OLD", 1), share("BOTH", 2)], at)
-        .unwrap();
-    store.replace_instruments(&[share("BOTH", 3)], at).unwrap();
-    assert_eq!(store.instruments_fetched_at().unwrap(), Some(at));
-    assert_eq!(store.instrument("OLD").unwrap(), None);
-    assert_eq!(store.instrument("BOTH").unwrap(), Some(share("BOTH", 3)));
 }

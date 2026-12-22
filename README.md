@@ -11,7 +11,7 @@ advice.
 | Phase | Build | State |
 | --- | --- | --- |
 | 1 | Workspace, core types, store, XBRL import | Built; not yet checked against 5 real companies |
-| 2 | Kite login and price history | Built; not yet run against a real Kite account |
+| 2 | Price history | Built |
 | 3 | Validation gate and rating engine | Not started |
 | 4 | Ratatui screens and charts | Not started |
 | 5 | Shareholding, announcements, backtest | Not started |
@@ -47,28 +47,31 @@ Data is kept in `stockstar.db` in your data folder. Use `--db` or
 
 ## Daily prices
 
-Prices come from [Kite Connect](https://kite.trade), Zerodha's paid API. Create
-an app at developers.kite.trade with `http://127.0.0.1` as its redirect address,
-then:
+Prices come from the public price history of [Upstox](https://upstox.com), an
+Indian stock broker. They are free, need no login, and go back to January 2000.
 
 ```sh
-stockstar login                   # once a day; asks for the API key and secret once
 stockstar fetch                   # every stored company, 10 years on the first run
-stockstar fetch SYMBOL --from 2010-01-01
+stockstar fetch SYMBOL --from 2000-01-01
 stockstar prices SYMBOL           # the latest days, each with its source
-stockstar logout                  # --forget-app also removes the key and secret
 ```
 
 - `fetch` asks only for days that are not stored yet. With nothing missing it
-  sends no request. Today counts as complete from 18:00, India time.
+  sends no request. A day can be fetched once it is over in India.
+- Companies are matched by ISIN, not by name or symbol. A share gets a new ISIN
+  after a split, so an old filing may hold one that Upstox no longer knows.
 - Each request also covers the last stored day. If its price has changed, as
   after a split or bonus, the whole history is fetched again, so old and new
   prices are never mixed. A shorter history never replaces a longer one.
-- Kite does not give ISINs, so a company is matched by its symbol. The first
-  fetch prints the name Kite uses; check that it is the same company.
-- The API key, secret and login are kept in your system keyring and nowhere
-  else. On Linux that needs GNOME Keyring, KWallet or KeePassXC.
-- Requests are spaced to stay within Kite's limit of three a second.
+- Only shares on NSE are covered, at one request a second.
+
+These prices are free to use but not open data. The
+[usage policy](https://upstox.com/developer/api-documentation/api-usage-policy)
+allows private use, including keeping the data, and forbids passing it on. So do
+not publish your database or show the prices to others. The policy also says
+that users need an Upstox account, although its staff
+[say](https://community.upstox.com/t/critical-security-bug-v3-historical-intraday-data-not-protected/14072)
+that the price history is open to all. Opening an account settles the question.
 
 ## Checking accuracy
 
@@ -100,9 +103,10 @@ does not give a wrong one. `stockstar inspect --raw FILE` lists the real tags.
 Not supported yet: insurers, a single equity figure for banks, and joining a
 company's history when its ISIN changes.
 
-Prices are stored as Kite sends them. Kite does not document whether they are
-adjusted for splits and bonuses, so they are not ready for rating until the
-validation gate of phase 3 checks them.
+Prices are stored as Upstox sends them. Upstox does not document whether they
+are adjusted for splits and bonuses. They were for the two events checked, the
+Reliance bonus of 2024 and the HDFC Bank split of 2019, but prices are not ready
+for rating until the validation gate of phase 3 checks each company.
 
 ## Layout
 
@@ -122,12 +126,8 @@ cargo test --workspace --locked
 cargo deny --locked check && cargo audit
 ```
 
-The tests talk to a stand-in for Kite on your own computer. One more test checks
-the real system keyring, under a name of its own:
-
-```sh
-cargo test -p stockstar-tui -- --ignored system_keyring
-```
+The tests talk to a stand-in for Upstox on your own computer. To check the real
+connection, run `cargo run -p stockstar-sources --example zz_probe`.
 
 The importer reads untrusted files, so fuzz it after changing it (needs a
 nightly compiler and `cargo-fuzz`):

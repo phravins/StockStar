@@ -1,24 +1,24 @@
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum KiteError {
-    #[error("the Kite login has ended; run `stockstar login`")]
-    SessionEnded,
-    #[error("Kite refused the request: {message} ({kind})")]
-    Refused { kind: String, message: String },
-    #[error("Kite is not available now (HTTP {0}); try again later")]
+pub enum UpstoxError {
+    #[error(
+        "Upstox knows no NSE share with this ISIN; a share gets a new ISIN after a split, \
+         and one that trades only on BSE is not covered"
+    )]
+    UnknownShare,
+    #[error("Upstox refused the request: {message} ({code})")]
+    Refused { code: String, message: String },
+    #[error("Upstox is not available now (HTTP {0}); try again later")]
     Unavailable(u16),
-    #[error("cannot reach Kite: {0}")]
+    #[error("cannot reach Upstox: {0}")]
     Network(String),
-    #[error("Kite sent a response that does not make sense: {0}")]
+    #[error("Upstox sent a response that does not make sense: {0}")]
     BadResponse(String),
 }
 
-impl KiteError {
-    /// Drops the address from the message, because some requests carry the
-    /// access token in it.
+impl UpstoxError {
     pub(super) fn network(error: reqwest::Error) -> Self {
-        let error = error.without_url();
         let mut text = error.to_string();
         let mut cause = std::error::Error::source(&error);
         while let Some(inner) = cause {

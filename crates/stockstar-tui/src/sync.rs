@@ -6,10 +6,10 @@
 
 use std::{io::Write, sync::Arc};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use jiff::{Timestamp, ToSpan, civil::Date};
-use stockstar_core::{DailyBar, Instrument, Isin, PriceFetch, to_india_time};
-use stockstar_sources::kite::{Kite, KiteError, Session};
+use stockstar_core::{DailyBar, Isin, PriceFetch, to_india_time};
+use stockstar_sources::upstox::{Upstox, UpstoxError};
 use stockstar_store::{CompanySummary, PriceHistory, PriceUpdate, Store};
 use thiserror::Error;
 use tokio::task::JoinSet;
@@ -19,21 +19,11 @@ use crate::Outcome;
 /// How far back the first fetch goes when the user does not say.
 const DEFAULT_YEARS: i32 = 10;
 
-/// Trading ends at 15:30, but the closing price is settled later.
-const DAY_IS_COMPLETE_AT_HOUR: i8 = 18;
-
-/// Kite adds the trading series to the symbol of a share that is not in the
-/// normal one: shares under trading limits, and those of small companies.
-/// Filings give the symbol without it.
-const SERIES: [&str; 5] = ["BE", "BZ", "SM", "ST", "SZ"];
-
-/// The latest day whose prices will not change any more today.
+/// The latest day whose prices can be asked for. Upstox adds a day to its
+/// history only after that day is over in India.
 pub fn last_complete_day(now: Timestamp) -> Date {
-    let local = to_india_time(now);
-    if local.hour() >= DAY_IS_COMPLETE_AT_HOUR {
-        return local.date();
-    }
-    local.date().yesterday().unwrap_or(local.date())
+    let today = to_india_time(now).date();
+    today.yesterday().unwrap_or(today)
 }
 
 /// Days to ask for, and the stored day among them that must not have changed.
@@ -47,8 +37,7 @@ struct Gap {
 /// One company that needs prices.
 #[derive(Debug, Clone)]
 pub struct Job {
-    isin: Isin,
-    symbol: String,
+    company: CompanySummary,
     /// The whole range that will be covered afterwards.
     first: Date,
     last: Date,
@@ -57,34 +46,22 @@ pub struct Job {
     oldest: Option<Date>,
 }
 
-pub enum Plan {
-    UpToDate(Date),
-    Fetch(Job),
-    NoSymbol,
-}
-
+/// Works out what to ask for. Gives `None` when nothing is missing.
 pub fn plan(
     store: &Store,
     company: &CompanySummary,
     from: Option<Date>,
     last: Date,
-) -> Result<Plan> {
+) -> Result<Option<Job>> {
     let history = store.price_history(&company.isin)?;
     let gaps = missing_days(history.as_ref(), from, last);
-    let first = match &history {
-        Some(h) => from.map_or(h.asked_from, |from| from.min(h.asked_from)),
-        None => gaps.first().map_or(last, |gap| gap.first),
+    let Some(first_gap) = gaps.first() else {
+        return Ok(None);
     };
-    if gaps.is_empty() {
-        return Ok(Plan::UpToDate(history.map_or(last, |h| h.asked_to)));
-    }
-    let Some(symbol) = company.symbol.clone() else {
-        return Ok(Plan::NoSymbol);
-    };
-    Ok(Plan::Fetch(Job {
-        isin: company.isin.clone(),
-        symbol,
-        first,
+    let asked_from = history.as_ref().map_or(first_gap.first, |h| h.asked_from);
+    Ok(Some(Job {
+        company: company.clone(),
+        first: from.map_or(asked_from, |from| from.min(asked_from)),
         last,
         gaps,
         oldest: history.and_then(|h| h.first).map(|bar| bar.day),
@@ -100,7 +77,7 @@ fn missing_days(history: Option<&PriceHistory>, from: Option<Date>, last: Date) 
         ..
     }) = history
     else {
-        let first = from.unwrap_or_else(|| last.saturating_sub(DEFAULT_YEARS.years()));
+        let first = from.unwrap_or_else(|| default_start(last));
         return Vec::from_iter((first <= last).then_some(Gap {
             first,
             last,
@@ -120,111 +97,101 @@ fn missing_days(history: Option<&PriceHistory>, from: Option<Date>, last: Date) 
     before.into_iter().chain(after).collect()
 }
 
-/// Fetches all jobs side by side within Kite's rate limits, and saves each
-/// company as soon as it is complete.
+/// Ten years that end on `last`, which is exactly what one request may cover.
+fn default_start(last: Date) -> Date {
+    let before = last.saturating_sub(DEFAULT_YEARS.years());
+    before.tomorrow().unwrap_or(before)
+}
+
+/// Fetches all jobs side by side within the rate limit, and saves each company
+/// as soon as it is complete.
 pub async fn run(
     store: &mut Store,
-    kite: Arc<Kite>,
-    session: Arc<Session>,
+    upstox: Arc<Upstox>,
     jobs: Vec<Job>,
-    now: Timestamp,
     out: &mut impl Write,
 ) -> Result<Outcome> {
-    let today = to_india_time(now).date();
-    let listed_at = store.instruments_fetched_at()?;
-    if listed_at.is_none_or(|at| to_india_time(at).date() != today) {
-        // Kite makes a new list each day and may renumber the shares in it.
-        store.replace_instruments(&kite.shares(&session).await?, now)?;
-    }
-
-    let mut problems = false;
+    let mut outcome = Outcome::Good;
     let mut running = JoinSet::new();
     for job in jobs {
-        let Some(share) = find_share(store, &job.symbol)? else {
-            problems = true;
-            writeln!(
-                out,
-                "{}: Kite lists no NSE share with this symbol",
-                job.symbol
-            )?;
-            continue;
-        };
-        if job.oldest.is_none() {
-            // Kite gives no ISIN, so the reader has to judge the match.
-            writeln!(
-                out,
-                "{}: matched by symbol to Kite's {}, \"{}\"",
-                job.symbol, share.symbol, share.name
-            )?;
-        }
-        let (kite, session) = (Arc::clone(&kite), Arc::clone(&session));
+        let upstox = Arc::clone(&upstox);
         running.spawn(async move {
-            let result = collect(&kite, &session, &job, share).await;
-            (job, result)
+            let result = collect(&upstox, &job).await;
+            (job.company, result)
         });
     }
     while let Some(finished) = running.join_next().await {
-        let (job, result) = finished?;
-        match result {
-            // Every other request would be refused too.
-            Err(Trouble::Kite(KiteError::SessionEnded)) => bail!(KiteError::SessionEnded),
+        let (company, result) = finished?;
+        let name = name(&company);
+        let update = match result {
+            Ok(update) => update,
             Err(trouble) => {
-                problems = true;
-                writeln!(out, "{}: {trouble}", job.symbol)?;
+                outcome = Outcome::Problems;
+                writeln!(out, "{name}: {trouble}")?;
+                continue;
             }
-            Ok(update) => {
-                store.save_prices(&job.isin, &update)?;
-                report(store, &job, &update, out)?;
-            }
+        };
+        store.save_prices(&company.isin, &update)?;
+        if update.replace {
+            writeln!(
+                out,
+                "{name}: past prices have changed at Upstox, as after a split or bonus, so the \
+                 whole history was fetched again"
+            )?;
+        }
+        write_state(store, &company, out)?;
+        for held in update.fetches.iter().flat_map(|fetch| &fetch.held) {
+            writeln!(out, "{name}: {} held back: {}", held.day, held.reason)?;
         }
     }
-    Ok(if problems {
-        Outcome::Problems
-    } else {
-        Outcome::Good
-    })
+    Ok(outcome)
 }
 
-fn find_share(store: &Store, symbol: &str) -> Result<Option<Instrument>> {
-    if let Some(share) = store.instrument(symbol)? {
-        return Ok(Some(share));
+/// Says how many days are stored for a company, and up to when.
+pub fn write_state(store: &Store, company: &CompanySummary, out: &mut impl Write) -> Result<()> {
+    if let Some(PriceHistory {
+        days,
+        last: Some(last),
+        asked_to,
+        ..
+    }) = store.price_history(&company.isin)?
+    {
+        writeln!(
+            out,
+            "{}: {days} days stored, the last is {}; up to date to {asked_to}",
+            name(company),
+            last.day
+        )?;
     }
-    for series in SERIES {
-        if let Some(share) = store.instrument(&format!("{symbol}-{series}"))? {
-            return Ok(Some(share));
-        }
-    }
-    Ok(None)
+    Ok(())
+}
+
+fn name(company: &CompanySummary) -> &str {
+    company.symbol.as_deref().unwrap_or(&company.name)
 }
 
 /// Why a company's prices were left as they are.
 #[derive(Debug, Error)]
 enum Trouble {
     #[error(transparent)]
-    Kite(#[from] KiteError),
+    Source(#[from] UpstoxError),
     /// Not remembered as an answer, because the days would never be asked for
     /// again.
-    #[error("Kite has no prices from {0} to {1}; nothing was changed")]
+    #[error("Upstox has no prices from {0} to {1}; nothing was changed")]
     NoPrices(Date, Date),
     #[error(
-        "Kite's past prices have changed and now start on {now}, but the stored ones start on \
+        "past prices at Upstox have changed and now start on {now}, but the stored ones start on \
          {stored}; nothing was changed, so that no older prices are lost"
     )]
     Shorter { now: Date, stored: Date },
 }
 
-async fn collect(
-    kite: &Kite,
-    session: &Session,
-    job: &Job,
-    share: Instrument,
-) -> Result<PriceUpdate, Trouble> {
+async fn collect(upstox: &Upstox, job: &Job) -> Result<PriceUpdate, Trouble> {
+    let isin: &Isin = &job.company.isin;
     let mut fetches = Vec::new();
     let mut replace = false;
     for gap in &job.gaps {
-        let pages = kite
-            .daily_prices(session, share.token, gap.first, gap.last)
-            .await?;
+        let pages = upstox.daily_prices(isin, gap.first, gap.last).await?;
         replace |= gap
             .overlap
             .as_ref()
@@ -232,9 +199,7 @@ async fn collect(
         fetches.extend(pages);
     }
     if replace {
-        fetches = kite
-            .daily_prices(session, share.token, job.first, job.last)
-            .await?;
+        fetches = upstox.daily_prices(isin, job.first, job.last).await?;
     }
     let first_bar = fetches
         .iter()
@@ -246,7 +211,6 @@ async fn collect(
         return Err(Trouble::Shorter { now, stored });
     }
     Ok(PriceUpdate {
-        symbol: share.symbol,
         asked_from: job.first,
         asked_to: job.last,
         fetches,
@@ -259,37 +223,6 @@ fn still_holds(stored: &DailyBar, pages: &[PriceFetch]) -> bool {
         .iter()
         .flat_map(|page| &page.bars)
         .any(|bar| bar.same_prices(stored))
-}
-
-fn report(store: &Store, job: &Job, update: &PriceUpdate, out: &mut impl Write) -> Result<()> {
-    if update.replace {
-        writeln!(
-            out,
-            "{}: past prices have changed at Kite, as after a split or bonus, so the whole \
-             history was fetched again",
-            job.symbol
-        )?;
-    }
-    if let Some(PriceHistory {
-        days,
-        last: Some(last),
-        ..
-    }) = store.price_history(&job.isin)?
-    {
-        writeln!(
-            out,
-            "{}: {days} days stored, the last is {}",
-            job.symbol, last.day
-        )?;
-    }
-    for held in update.fetches.iter().flat_map(|fetch| &fetch.held) {
-        writeln!(
-            out,
-            "{}: {} held back: {}",
-            job.symbol, held.day, held.reason
-        )?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

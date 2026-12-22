@@ -1,13 +1,12 @@
 use jiff::{Timestamp, civil::Date};
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
-use stockstar_core::{DailyBar, HeldBar, Instrument, Isin, PriceFetch, SourceKind};
+use stockstar_core::{DailyBar, HeldBar, Isin, PriceFetch, SourceKind};
 
 use crate::{Store, StoreError, read::parsed, write::instant};
 
 /// What is known about a company's price history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriceHistory {
-    pub symbol: String,
     /// Every day from here to `asked_to` has been asked for.
     pub asked_from: Date,
     pub asked_to: Date,
@@ -20,7 +19,6 @@ pub struct PriceHistory {
 /// New prices for one company, saved together or not at all.
 #[derive(Debug, Clone)]
 pub struct PriceUpdate {
-    pub symbol: String,
     pub asked_from: Date,
     pub asked_to: Date,
     pub fetches: Vec<PriceFetch>,
@@ -39,15 +37,14 @@ pub struct StoredBar {
 
 impl Store {
     pub fn price_history(&self, isin: &Isin) -> Result<Option<PriceHistory>, StoreError> {
-        let sql = "SELECT symbol, asked_from, asked_to,
+        let sql = "SELECT asked_from, asked_to,
                        (SELECT COUNT(*) FROM price_bar b WHERE b.isin = h.isin)
                    FROM price_history h WHERE isin = ?1";
         let history = self.db.query_row(sql, [isin.as_str()], |row| {
             Ok(PriceHistory {
-                symbol: row.get(0)?,
-                asked_from: parsed(row, 1)?,
-                asked_to: parsed(row, 2)?,
-                days: row.get(3)?,
+                asked_from: parsed(row, 0)?,
+                asked_to: parsed(row, 1)?,
+                days: row.get(2)?,
                 first: None,
                 last: None,
                 held: Vec::new(),
@@ -109,14 +106,12 @@ impl Store {
             tx.execute("DELETE FROM price_history WHERE isin = ?1", [isin.as_str()])?;
         }
         tx.execute(
-            "INSERT INTO price_history (isin, symbol, asked_from, asked_to) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO price_history (isin, asked_from, asked_to) VALUES (?1, ?2, ?3)
              ON CONFLICT (isin) DO UPDATE SET
-                 symbol = excluded.symbol,
                  asked_from = MIN(asked_from, excluded.asked_from),
                  asked_to = MAX(asked_to, excluded.asked_to)",
             params![
                 isin.as_str(),
-                update.symbol,
                 update.asked_from.to_string(),
                 update.asked_to.to_string(),
             ],
@@ -124,52 +119,6 @@ impl Store {
         for fetch in &update.fetches {
             insert_fetch(&tx, isin, fetch)?;
         }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// When the list of shares was fetched, if it ever was.
-    pub fn instruments_fetched_at(&self) -> Result<Option<Timestamp>, StoreError> {
-        let sql = "SELECT fetched_at FROM instrument_list";
-        Ok(self
-            .db
-            .query_row(sql, [], |row| parsed(row, 0))
-            .optional()?)
-    }
-
-    pub fn instrument(&self, symbol: &str) -> Result<Option<Instrument>, StoreError> {
-        let sql = "SELECT symbol, token, name FROM instrument WHERE symbol = ?1";
-        let found = self.db.query_row(sql, [symbol], |row| {
-            Ok(Instrument {
-                symbol: row.get(0)?,
-                token: row.get(1)?,
-                name: row.get(2)?,
-            })
-        });
-        Ok(found.optional()?)
-    }
-
-    pub fn replace_instruments(
-        &mut self,
-        shares: &[Instrument],
-        fetched_at: Timestamp,
-    ) -> Result<(), StoreError> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM instrument", [])?;
-        {
-            let mut add =
-                tx.prepare("INSERT INTO instrument (symbol, token, name) VALUES (?1, ?2, ?3)")?;
-            for share in shares {
-                add.execute(params![share.symbol, share.token, share.name])?;
-            }
-        }
-        tx.execute(
-            "INSERT INTO instrument_list (id, fetched_at) VALUES (1, ?1)
-             ON CONFLICT (id) DO UPDATE SET fetched_at = excluded.fetched_at",
-            [instant(fetched_at)],
-        )?;
         tx.commit()?;
         Ok(())
     }

@@ -114,7 +114,7 @@ coded_enum! {
 coded_enum! {
     SourceKind, "source" {
         NseFiling = "nse_filing", "Company filing on NSE";
-        KiteApi = "kite_api", "Kite Connect";
+        UpstoxApi = "upstox_api", "Upstox";
     }
 }
 

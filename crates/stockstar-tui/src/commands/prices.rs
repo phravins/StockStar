@@ -2,21 +2,15 @@ use std::{io::Write, sync::Arc};
 
 use anyhow::{Result, bail, ensure};
 use jiff::{Timestamp, civil::Date};
-use stockstar_sources::kite::{Kite, KiteError};
+use stockstar_sources::upstox::Upstox;
 use stockstar_store::Store;
 
 use super::show::{find, write_heading};
-use crate::{
-    Outcome,
-    format::group_indian,
-    sync::{self, Plan},
-    vault::{SecretStore, Vault},
-};
+use crate::{Outcome, format::group_indian, sync};
 
-pub async fn fetch<S: SecretStore>(
+pub async fn fetch(
     store: &mut Store,
-    vault: &Vault<S>,
-    kite: Kite,
+    upstox: Upstox,
     names: &[String],
     from: Option<Date>,
     now: Timestamp,
@@ -42,36 +36,13 @@ pub async fn fetch<S: SecretStore>(
     companies.dedup_by(|a, b| a.isin == b.isin);
 
     let mut jobs = Vec::new();
-    let mut without_symbol = false;
     for company in &companies {
-        let name = company.symbol.as_deref().unwrap_or(&company.name);
         match sync::plan(store, company, from, last)? {
-            Plan::UpToDate(day) => writeln!(out, "{name}: up to date, asked for up to {day}")?,
-            Plan::Fetch(job) => jobs.push(job),
-            Plan::NoSymbol => {
-                without_symbol = true;
-                writeln!(
-                    out,
-                    "{name}: no symbol is stored, so its prices cannot be found"
-                )?;
-            }
+            Some(job) => jobs.push(job),
+            None => sync::write_state(store, company, out)?,
         }
     }
-    let mut outcome = Outcome::Good;
-    if !jobs.is_empty() {
-        // Looked up only now: with nothing to fetch, no login is needed.
-        let session = match vault.session()? {
-            None => bail!("you are not logged in to Kite; run `stockstar login`"),
-            Some(session) if session.has_ended(now) => bail!(KiteError::SessionEnded),
-            Some(session) => session,
-        };
-        outcome = sync::run(store, Arc::new(kite), Arc::new(session), jobs, now, out).await?;
-    }
-    Ok(if without_symbol {
-        Outcome::Problems
-    } else {
-        outcome
-    })
+    sync::run(store, Arc::new(upstox), jobs, out).await
 }
 
 pub fn show(
@@ -91,8 +62,8 @@ pub fn show(
     write_heading(&company, out)?;
     writeln!(
         out,
-        "{} days of prices for {}, asked for from {} to {}",
-        history.days, history.symbol, history.asked_from, history.asked_to
+        "{} days of prices, asked for from {} to {}",
+        history.days, history.asked_from, history.asked_to
     )?;
     if history.asked_to < sync::last_complete_day(now) {
         writeln!(

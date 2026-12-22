@@ -6,6 +6,7 @@ use crate::StoreError;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_filings.sql"),
     include_str!("../migrations/0002_prices.sql"),
+    include_str!("../migrations/0003_prices_by_isin.sql"),
 ];
 
 pub(crate) fn run(db: &mut Connection) -> Result<(), StoreError> {

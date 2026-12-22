@@ -4,11 +4,10 @@
 mod commands;
 mod format;
 mod sync;
-mod vault;
 
 #[cfg(test)]
-#[path = "../../stockstar-sources/tests/support/fake_kite.rs"]
-mod fake_kite;
+#[path = "../../stockstar-sources/tests/support/fake_server.rs"]
+mod fake_server;
 
 use std::{
     future::Future,
@@ -21,9 +20,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use jiff::{Timestamp, civil::Date};
 use stockstar_core::{Basis, Isin, parse_date};
-use stockstar_sources::{india::ResultsForm, kite::Kite};
+use stockstar_sources::{india::ResultsForm, upstox::Upstox};
 use stockstar_store::Store;
-use vault::{Keyring, Vault};
 
 /// Rates listed companies using only data whose source can be traced.
 #[derive(Parser)]
@@ -69,15 +67,7 @@ enum Command {
         /// ISIN or symbol
         company: String,
     },
-    /// Log in to Kite Connect, which is needed once a day to fetch prices
-    Login,
-    /// End the Kite login
-    Logout {
-        /// Also remove the API key and secret from your keyring
-        #[arg(long)]
-        forget_app: bool,
-    },
-    /// Fetch the daily prices that are missing from Kite
+    /// Fetch the daily prices that are missing, from Upstox
     Fetch {
         /// ISINs or symbols [default: every stored company]
         companies: Vec<String>,
@@ -168,30 +158,10 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<Outcome> {
             as_of,
         } => commands::show::figures(&open_store(db)?, &company, basis, as_of, out),
         Command::Filings { company } => commands::show::filings(&open_store(db)?, &company, out),
-        Command::Login => {
-            let kite = Kite::new()?;
-            let mut terminal = commands::login::Terminal;
-            wait(commands::login::login(
-                &Vault(Keyring::new()),
-                &mut terminal,
-                &kite,
-                out,
-            ))
-        }
-        Command::Logout { forget_app } => {
-            let kite = Kite::new()?;
-            wait(commands::login::logout(
-                &Vault(Keyring::new()),
-                &kite,
-                forget_app,
-                out,
-            ))
-        }
         Command::Fetch { companies, from } => {
-            let (mut store, kite, now) = (open_store(db)?, Kite::new()?, Timestamp::now());
-            let vault = Vault(Keyring::new());
+            let (mut store, upstox, now) = (open_store(db)?, Upstox::new()?, Timestamp::now());
             wait(commands::prices::fetch(
-                &mut store, &vault, kite, &companies, from, now, out,
+                &mut store, upstox, &companies, from, now, out,
             ))
         }
         Command::Prices { company, days } => {

@@ -59,16 +59,6 @@ pub struct PriceFetch {
     pub held: Vec<HeldBar>,
 }
 
-/// A share as the price source lists it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Instrument {
-    pub symbol: String,
-    /// The number the source uses in price requests. It can change, so the
-    /// symbol is the key.
-    pub token: u32,
-    pub name: String,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
