@@ -1,0 +1,22 @@
+[package]
+name = "stockstar-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+stockstar-sources = { path = "../crates/stockstar-sources" }
+
+[[bin]]
+name = "results_file"
+path = "fuzz_targets/results_file.rs"
+test = false
+doc = false
+bench = false
+
+# Kept out of the main workspace because it needs a nightly compiler.
+[workspace]

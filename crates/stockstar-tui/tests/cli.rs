@@ -1,0 +1,135 @@
+//! Runs the real program on made-up filings.
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use tempfile::TempDir;
+
+const COMPANY: &str =
+    include_str!("../../stockstar-sources/tests/fixtures/ind_as_consolidated_q4.xml");
+const BANK: &str = include_str!("../../stockstar-sources/tests/fixtures/bank_standalone_q1.xml");
+const PUBLISHED: &str = include_str!("../../../accuracy/example.toml");
+
+struct Desk {
+    dir: TempDir,
+}
+
+impl Desk {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn file(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.dir.path().join(name);
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn run(&self, args: &[&str], file: Option<&Path>) -> (bool, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_stockstar"))
+            .env("STOCKSTAR_DB", self.dir.path().join("test.db"))
+            .args(args)
+            .args(file)
+            .output()
+            .unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        (output.status.success(), String::from_utf8(text).unwrap())
+    }
+}
+
+#[test]
+fn import_show_and_verify() {
+    let desk = Desk::new();
+    let filing = desk.file("INDAS_1_25042025183000_WEB.xml", COMPANY);
+    let (ok, text) = desk.run(&["import"], Some(&filing));
+    assert!(ok, "{text}");
+    assert!(text.contains("stored as version 1"), "{text}");
+
+    let (ok, text) = desk.run(&["show", "exampleind"], None);
+    assert!(ok, "{text}");
+    let line = text.lines().find(|l| l.contains("4,567.00 cr")).unwrap();
+    for part in [
+        "Revenue from operations",
+        "Ind AS",
+        "filed 2025-04-25 v1",
+        "INDAS_1_",
+    ] {
+        assert!(line.contains(part), "{line}");
+    }
+
+    let published = desk.file("good.toml", PUBLISHED);
+    let (ok, text) = desk.run(&["verify"], Some(&published));
+    assert!(ok && text.contains("1 of 1 companies match"), "{text}");
+}
+
+#[test]
+fn verify_reports_wrong_and_missing_figures() {
+    let desk = Desk::new();
+    let filing = desk.file("INDAS_1_25042025183000_WEB.xml", COMPANY);
+    desk.run(&["import"], Some(&filing));
+
+    let wrong = desk.file("wrong.toml", &PUBLISHED.replace("4,567.00", "4,567.01"));
+    let (ok, text) = desk.run(&["verify"], Some(&wrong));
+    assert!(!ok && text.contains("DIFFERS, stored 4567"), "{text}");
+
+    let missing = desk.file(
+        "missing.toml",
+        &PUBLISHED.replace("net_profit", "tax_expense"),
+    );
+    let (ok, text) = desk.run(&["verify"], Some(&missing));
+    assert!(
+        !ok && text.contains("MISSING") && text.contains("0 of 1"),
+        "{text}"
+    );
+}
+
+#[test]
+fn import_asks_for_what_the_file_lacks() {
+    let desk = Desk::new();
+    let filing = desk.file("bank.xml", BANK);
+    let (ok, text) = desk.run(&["import"], Some(&filing));
+    assert!(!ok && text.contains("--isin"), "{text}");
+    let (ok, text) = desk.run(&["import", "--isin", "INE0TESTB012"], Some(&filing));
+    assert!(!ok && text.contains("--filed"), "{text}");
+    let given = ["import", "--isin", "INE0TESTB012", "--filed", "2024-07-20"];
+    let (ok, text) = desk.run(&given, Some(&filing));
+    assert!(ok, "{text}");
+    // A second import changes nothing, and says so.
+    let (ok, text) = desk.run(&given, Some(&filing));
+    assert!(ok && text.contains("already stored"), "{text}");
+}
+
+#[test]
+fn one_bad_file_does_not_stop_the_others() {
+    let desk = Desk::new();
+    let bad = desk.file("bad.xml", "<!DOCTYPE x><x/>");
+    let good = desk.file("INDAS_1_25042025183000_WEB.xml", COMPANY);
+    let (ok, text) = desk.run(&["import", bad.to_str().unwrap()], Some(&good));
+    assert!(!ok);
+    assert!(
+        text.contains("DOCTYPE") && text.contains("stored as version 1"),
+        "{text}"
+    );
+}
+
+#[test]
+fn raw_inspection_works_on_files_that_cannot_be_imported() {
+    let desk = Desk::new();
+    let unknown = desk.file("x.xml", &COMPANY.replace("NatureOfReport", "KindOfReport"));
+    let (ok, text) = desk.run(&["inspect"], Some(&unknown));
+    assert!(!ok && text.contains("standalone or consolidated"), "{text}");
+    let (ok, text) = desk.run(&["inspect", "--raw"], Some(&unknown));
+    assert!(
+        ok && text.contains("KindOfReportStandaloneConsolidated = Consolidated"),
+        "{text}"
+    );
+    // Inspecting stores nothing.
+    let (_, text) = desk.run(&["companies"], None);
+    assert!(text.contains("No companies yet"), "{text}");
+}

@@ -1,0 +1,33 @@
+# The numbers here belong to the made-up company used in the tests. Copy this
+# file for each real company and type in what its published results say.
+isin = "INE0SYNTH010"
+basis = "consolidated"
+
+# The unit of the printed amounts: "one", "lakh", "million" or "crore".
+# Per-share figures are always in rupees.
+unit = "crore"
+
+# Where you read the numbers, so that they can be checked again.
+source = "Made-up results statement for the year to 31 March 2025"
+
+# Keep every number in quotes and type it as printed, zeros included. The
+# number of decimals decides how closely the stored value must agree.
+[[figure]]
+metric = "revenue"
+period = "2024-04-01..2025-03-31"
+published = "4,567.00"
+
+[[figure]]
+metric = "net_profit"
+period = "2025-01-01..2025-03-31"
+published = "112.00"
+
+[[figure]]
+metric = "basic_eps"
+period = "2024-04-01..2025-03-31"
+published = "41.80"
+
+[[figure]]
+metric = "total_assets"
+period = "2025-03-31"
+published = "6,000.00"

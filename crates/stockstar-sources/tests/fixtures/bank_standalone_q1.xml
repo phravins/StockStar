@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A made-up bank that made a loss. The layout follows an older banking filing for the first quarter. -->
+<xbrl
+    xmlns="http://www.xbrl.org/2003/instance"
+    xmlns:iso4217="http://www.xbrl.org/2003/iso4217"
+    xmlns:in-bse-fin="http://www.bseindia.com/xbrl/fin/2020-03-31/in-bse-fin">
+  <context id="OneD">
+    <entity><identifier scheme="http://www.example.com">999002</identifier></entity>
+    <period><startDate>2024-04-01</startDate><endDate>2024-06-30</endDate></period>
+  </context>
+  <context id="FourD">
+    <entity><identifier scheme="http://www.example.com">999002</identifier></entity>
+    <period><startDate>2024-04-01</startDate><endDate>2024-06-30</endDate></period>
+  </context>
+  <unit id="INR"><measure>iso4217:INR</measure></unit>
+  <in-bse-fin:Symbol contextRef="OneD">EXAMPLEBNK</in-bse-fin:Symbol>
+  <in-bse-fin:NameOfTheCompany contextRef="OneD">Example Bank Limited</in-bse-fin:NameOfTheCompany>
+  <in-bse-fin:NatureOfReportStandaloneConsolidated contextRef="OneD">Standalone</in-bse-fin:NatureOfReportStandaloneConsolidated>
+  <in-bse-fin:WhetherResultsAreAuditedOrUnaudited contextRef="OneD">Un-Audited</in-bse-fin:WhetherResultsAreAuditedOrUnaudited>
+  <in-bse-fin:InterestEarned contextRef="OneD" unitRef="INR" decimals="-5">8000000000</in-bse-fin:InterestEarned>
+  <in-bse-fin:InterestEarned contextRef="FourD" unitRef="INR" decimals="-5">8000000000</in-bse-fin:InterestEarned>
+  <in-bse-fin:ProfitLossForThePeriod contextRef="OneD" unitRef="INR" decimals="-5">-250500000</in-bse-fin:ProfitLossForThePeriod>
+  <in-bse-fin:ProfitLossForThePeriod contextRef="FourD" unitRef="INR" decimals="-5">-250500000</in-bse-fin:ProfitLossForThePeriod>
+</xbrl>

@@ -1,0 +1,249 @@
+use std::{fmt, str::FromStr};
+
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::{Isin, Metric, Period, clean_text};
+
+/// A stored or typed code that StockStar does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("unknown {what}: {code}")]
+pub struct UnknownCode {
+    what: &'static str,
+    code: String,
+}
+
+impl UnknownCode {
+    pub fn new(what: &'static str, code: &str) -> Self {
+        Self {
+            what,
+            code: clean_text(code),
+        }
+    }
+}
+
+/// Defines an enum that is stored as a fixed text code.
+macro_rules! coded_enum {
+    ($(#[$meta:meta])* $name:ident, $what:literal { $($(#[$doc:meta])* $variant:ident = $code:literal, $label:literal;)* }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "&'static str")]
+        pub enum $name { $($(#[$doc])* $variant,)* }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant,)*];
+
+            /// The stable name used in the database.
+            pub const fn code(self) -> &'static str {
+                match self { $(Self::$variant => $code,)* }
+            }
+
+            pub const fn label(self) -> &'static str {
+                match self { $(Self::$variant => $label,)* }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.pad(self.label())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = UnknownCode;
+
+            fn from_str(raw: &str) -> Result<Self, Self::Err> {
+                Self::ALL
+                    .iter()
+                    .copied()
+                    .find(|v| v.code() == raw)
+                    .ok_or_else(|| UnknownCode::new($what, raw))
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = UnknownCode;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                value.parse()
+            }
+        }
+
+        impl From<$name> for &'static str {
+            fn from(value: $name) -> Self {
+                value.code()
+            }
+        }
+    };
+}
+
+coded_enum! {
+    /// Whether figures cover the company alone or the whole group. The two
+    /// are stored apart and never mixed.
+    Basis, "basis" {
+        Standalone = "standalone", "Standalone";
+        Consolidated = "consolidated", "Consolidated";
+    }
+}
+
+coded_enum! {
+    AccountingStandard, "accounting standard" {
+        IndAs = "ind_as", "Ind AS";
+        /// The older Indian standards, still used by banks and many SMEs.
+        IndianGaap = "indian_gaap", "Indian GAAP";
+        UsGaap = "us_gaap", "US GAAP";
+        Ifrs = "ifrs", "IFRS";
+        JGaap = "j_gaap", "J-GAAP";
+    }
+}
+
+coded_enum! {
+    /// Lenders need their own rating rules, so the kind is stored on import.
+    EntityKind, "company kind" {
+        General = "general", "General";
+        Nbfc = "nbfc", "NBFC";
+        Bank = "bank", "Bank";
+    }
+}
+
+coded_enum! {
+    SourceKind, "source" {
+        NseFiling = "nse_filing", "Company filing on NSE";
+    }
+}
+
+coded_enum! {
+    /// How the filing date became known.
+    DateOrigin, "date origin" {
+        User = "user", "entered by you";
+        FileName = "file_name", "read from the file name";
+    }
+}
+
+coded_enum! {
+    /// How the ISIN became known. Only `Filing` proves that the file itself
+    /// names the company.
+    IsinOrigin, "ISIN origin" {
+        Filing = "filing", "stated in the filing";
+        User = "user", "entered by you";
+    }
+}
+
+/// A three-letter ISO 4217 currency code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Currency([u8; 3]);
+
+impl Currency {
+    pub const INR: Self = Self(*b"INR");
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("???")
+    }
+}
+
+impl FromStr for Currency {
+    type Err = UnknownCode;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.as_bytes() {
+            &[a, b, c] if [a, b, c].iter().all(u8::is_ascii_uppercase) => Ok(Self([a, b, c])),
+            _ => Err(UnknownCode::new("currency", raw)),
+        }
+    }
+}
+
+impl fmt::Display for Currency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+/// When a filing became public. This is the date that later stops a backtest
+/// from seeing results before the market did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilingDate {
+    pub date: NaiveDate,
+    pub time: Option<NaiveTime>,
+    pub origin: DateOrigin,
+}
+
+/// Where a file came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRecord {
+    pub kind: SourceKind,
+    pub file_name: String,
+    /// SHA-256 of the exact bytes, in lower-case hex.
+    pub sha256: String,
+    pub byte_len: u64,
+    pub fetched_at: DateTime<Utc>,
+}
+
+/// One number from a filing, in full units: rupees, not lakhs or crores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Figure {
+    pub metric: Metric,
+    pub period: Period,
+    pub value: Decimal,
+    pub currency: Currency,
+    /// The tag the value was read from, kept so it can be found in the file.
+    pub tag: String,
+}
+
+/// A value that was found but could not be used safely. It is kept with its
+/// reason so that a gap can be explained, and it is never scored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldFact {
+    pub metric: Metric,
+    pub tag: String,
+    pub reason: String,
+}
+
+/// A parsed filing, ready to store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilingRecord {
+    pub isin: Isin,
+    pub isin_origin: IsinOrigin,
+    pub company_name: String,
+    pub symbol: Option<String>,
+    pub entity_kind: EntityKind,
+    pub basis: Basis,
+    pub standard: AccountingStandard,
+    pub audited: Option<bool>,
+    /// The period the filing reports on, usually one quarter.
+    pub period: Period,
+    pub filed: FilingDate,
+    pub source: SourceRecord,
+    pub figures: Vec<Figure>,
+    pub held: Vec<HeldFact>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_round_trip() {
+        for basis in Basis::ALL {
+            assert_eq!(basis.code().parse(), Ok(*basis));
+        }
+        for standard in AccountingStandard::ALL {
+            assert_eq!(standard.code().parse(), Ok(*standard));
+        }
+    }
+
+    #[test]
+    fn currency_is_three_capitals() {
+        assert_eq!("INR".parse(), Ok(Currency::INR));
+        for bad in ["inr", "IN", "RUPEE", "IN1"] {
+            assert!(bad.parse::<Currency>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn unknown_codes_are_safe_to_print() {
+        let error = "x\u{1b}[31m".parse::<Basis>().unwrap_err();
+        assert_eq!(error.to_string(), "unknown basis: x[31m");
+    }
+}

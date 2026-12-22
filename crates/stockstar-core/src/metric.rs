@@ -1,0 +1,127 @@
+use std::{fmt, str::FromStr};
+
+use serde::{Deserialize, Serialize};
+
+use crate::UnknownCode;
+
+/// What a figure measures, which decides the unit and period it must have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricKind {
+    /// Money earned or spent over a duration.
+    Flow,
+    /// Money at one date.
+    Balance,
+    /// Money per share over a duration.
+    PerShare,
+    /// The face value or the paid-up capital of the shares at one date.
+    ShareCapital,
+}
+
+macro_rules! metrics {
+    ($($(#[$doc:meta])* $name:ident, $code:literal, $label:literal, $kind:ident;)*) => {
+        /// The figures StockStar stores. The same metric means the same thing
+        /// for every market; adapters map local tag names onto these.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "&'static str")]
+        pub enum Metric { $($(#[$doc])* $name,)* }
+
+        impl Metric {
+            pub const ALL: &'static [Metric] = &[$(Metric::$name,)*];
+
+            /// The stable name used in the database and in accuracy files.
+            pub const fn code(self) -> &'static str {
+                match self { $(Self::$name => $code,)* }
+            }
+
+            pub const fn label(self) -> &'static str {
+                match self { $(Self::$name => $label,)* }
+            }
+
+            pub const fn kind(self) -> MetricKind {
+                match self { $(Self::$name => MetricKind::$kind,)* }
+            }
+        }
+    };
+}
+
+metrics! {
+    Revenue, "revenue", "Revenue from operations", Flow;
+    /// Banks report this in place of revenue from operations.
+    InterestEarned, "interest_earned", "Interest earned", Flow;
+    InterestExpended, "interest_expended", "Interest expended", Flow;
+    OtherIncome, "other_income", "Other income", Flow;
+    TotalIncome, "total_income", "Total income", Flow;
+    FinanceCosts, "finance_costs", "Finance costs", Flow;
+    Depreciation, "depreciation", "Depreciation and amortisation", Flow;
+    TotalExpenses, "total_expenses", "Total expenses", Flow;
+    ProfitBeforeTax, "profit_before_tax", "Profit before tax", Flow;
+    TaxExpense, "tax_expense", "Tax expense", Flow;
+    /// Includes the share that belongs to minority holders.
+    NetProfit, "net_profit", "Net profit", Flow;
+    NetProfitOwners, "net_profit_owners", "Net profit, owners of parent", Flow;
+    BasicEps, "basic_eps", "Basic EPS", PerShare;
+    DilutedEps, "diluted_eps", "Diluted EPS", PerShare;
+    TotalAssets, "total_assets", "Total assets", Balance;
+    /// Includes the share that belongs to minority holders.
+    TotalEquity, "total_equity", "Total equity", Balance;
+    EquityOwners, "equity_owners", "Equity, owners of parent", Balance;
+    TotalLiabilities, "total_liabilities", "Total liabilities", Balance;
+    EquityAndLiabilities, "equity_and_liabilities", "Equity and liabilities", Balance;
+    BorrowingsNonCurrent, "borrowings_non_current", "Borrowings, non-current", Balance;
+    BorrowingsCurrent, "borrowings_current", "Borrowings, current", Balance;
+    Deposits, "deposits", "Deposits", Balance;
+    Advances, "advances", "Advances", Balance;
+    /// Face value times the number of shares.
+    PaidUpEquity, "paid_up_equity", "Paid-up equity share capital", ShareCapital;
+    FaceValue, "face_value", "Face value per share", ShareCapital;
+    CashFromOperations, "cash_from_operations", "Cash from operating activities", Flow;
+}
+
+impl fmt::Display for Metric {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.code())
+    }
+}
+
+impl FromStr for Metric {
+    type Err = UnknownCode;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|m| m.code() == raw)
+            .ok_or_else(|| UnknownCode::new("metric", raw))
+    }
+}
+
+impl TryFrom<String> for Metric {
+    type Error = UnknownCode;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<Metric> for &'static str {
+    fn from(value: Metric) -> Self {
+        value.code()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn codes_are_unique_and_round_trip() {
+        let codes: HashSet<_> = Metric::ALL.iter().map(|m| m.code()).collect();
+        assert_eq!(codes.len(), Metric::ALL.len());
+        for metric in Metric::ALL {
+            assert_eq!(metric.code().parse(), Ok(*metric));
+        }
+        assert!("revnue".parse::<Metric>().is_err());
+    }
+}

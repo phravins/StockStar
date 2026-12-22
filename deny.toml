@@ -1,0 +1,39 @@
+# Supply chain rules, checked in CI by `cargo deny check`.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+ignore = [
+    # Not a vulnerability: chrono has had no maintainer since September 2026.
+    # The architecture plan names it, so moving to jiff or time is an open
+    # decision. Remove this line once that is settled.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known flaw; replacement to be decided" },
+]
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+exceptions = [
+    # MPL-2.0 covers changes to the crate's own files; it is used unmodified.
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+]
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # TLS goes through rustls, so OpenSSL must not come in by accident.
+    { crate = "openssl-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

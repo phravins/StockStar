@@ -1,0 +1,13 @@
+/target
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
+
+# Local data. Downloaded filings and the database stay on your machine.
+*.db
+*.db-shm
+*.db-wal
+/filings
+/accuracy/*.toml
+!/accuracy/example.toml
