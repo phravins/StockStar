@@ -1,0 +1,17 @@
+[package]
+name = "stockstar-core"
+description = "Types and rules for StockStar. No network and no disk access."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+//! Types and rules shared by every part of StockStar.
+//!
+//! This crate does no network or disk access, so everything in it can be
+//! tested with plain values.
+
+mod filing;
+mod isin;
+mod metric;
+mod period;
+mod text;
+
+pub use filing::{
+    AccountingStandard, Basis, Currency, DateOrigin, EntityKind, Figure, FilingDate, FilingRecord,
+    HeldFact, IsinOrigin, SourceKind, SourceRecord, UnknownCode,
+};
+pub use isin::{Isin, IsinError};
+pub use metric::{Metric, MetricKind};
+pub use period::{Period, PeriodError, PeriodLength};
+pub use text::clean_text;

@@ -1,0 +1,243 @@
+use chrono::SecondsFormat;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use stockstar_core::{FilingRecord, Isin, IsinOrigin};
+
+use crate::{Store, StoreError, read::parsed};
+
+/// What happened to a filing that was given to the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Saved {
+    Stored {
+        version: u32,
+    },
+    /// The same file, byte for byte, was read again in place of the first time.
+    Replaced {
+        version: u32,
+    },
+    /// The same file is already there, so nothing was changed.
+    AlreadyStored {
+        isin: Isin,
+        version: u32,
+    },
+}
+
+struct Existing {
+    source_file_id: i64,
+    isin: Isin,
+    basis: String,
+    period_end: String,
+    version: u32,
+}
+
+impl Store {
+    /// Stores a filing with all its figures, or nothing at all. With `replace`,
+    /// a file that is already stored is read again, which is how a wrong ISIN
+    /// or layout is corrected.
+    pub fn save_filing(
+        &mut self,
+        filing: &FilingRecord,
+        replace: bool,
+    ) -> Result<Saved, StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = find_by_hash(&tx, &filing.source.sha256)?;
+        if let (Some(found), false) = (&existing, replace) {
+            return Ok(Saved::AlreadyStored {
+                isin: found.isin.clone(),
+                version: found.version,
+            });
+        }
+        if let Some(found) = &existing {
+            remove(&tx, found)?;
+        }
+        refuse_symbol_clash(&tx, filing)?;
+
+        let period_end = filing.period.end().to_string();
+        let same_place = existing.as_ref().filter(|found| {
+            found.isin == filing.isin
+                && found.basis == filing.basis.code()
+                && found.period_end == period_end
+        });
+        let version = match same_place {
+            Some(found) => found.version,
+            None => next_version(&tx, filing, &period_end)?,
+        };
+        let filing_id = insert(&tx, filing, &period_end, version)?;
+        refresh_company(&tx, filing, filing_id)?;
+        tx.commit()?;
+        Ok(match existing {
+            Some(_) => Saved::Replaced { version },
+            None => Saved::Stored { version },
+        })
+    }
+}
+
+fn find_by_hash(tx: &Transaction, sha256: &str) -> Result<Option<Existing>, StoreError> {
+    let sql = "SELECT s.id, f.isin, f.basis, f.period_end, f.version
+               FROM source_file s JOIN filing f ON f.source_file_id = s.id
+               WHERE s.sha256 = ?1";
+    let found = tx.query_row(sql, [sha256], |row| {
+        Ok(Existing {
+            source_file_id: row.get(0)?,
+            isin: parsed(row, 1)?,
+            basis: row.get(2)?,
+            period_end: row.get(3)?,
+            version: row.get(4)?,
+        })
+    });
+    Ok(found.optional()?)
+}
+
+fn remove(tx: &Transaction, existing: &Existing) -> Result<(), StoreError> {
+    // The filing, its figures and its held facts go with the source file.
+    tx.execute(
+        "DELETE FROM source_file WHERE id = ?1",
+        [existing.source_file_id],
+    )?;
+    tx.execute(
+        "DELETE FROM company WHERE isin = ?1
+         AND NOT EXISTS (SELECT 1 FROM filing WHERE filing.isin = company.isin)",
+        [existing.isin.as_str()],
+    )?;
+    Ok(())
+}
+
+/// Catches a mistyped ISIN. When the file states the ISIN itself it is
+/// believed, because an ISIN can change, for example after a share split.
+fn refuse_symbol_clash(tx: &Transaction, filing: &FilingRecord) -> Result<(), StoreError> {
+    let (IsinOrigin::User, Some(symbol)) = (filing.isin_origin, &filing.symbol) else {
+        return Ok(());
+    };
+    let known: Vec<Isin> = tx
+        .prepare_cached("SELECT isin FROM company WHERE symbol = ?1")?
+        .query_map([symbol], |row| parsed(row, 0))?
+        .collect::<Result<_, _>>()?;
+    match known.first() {
+        Some(stored) if !known.contains(&filing.isin) => Err(StoreError::SymbolHasOtherIsin {
+            symbol: symbol.clone(),
+            stored: stored.clone(),
+            given: filing.isin.clone(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn next_version(
+    tx: &Transaction,
+    filing: &FilingRecord,
+    period_end: &str,
+) -> Result<u32, StoreError> {
+    let sql = "SELECT COALESCE(MAX(version), 0) + 1 FROM filing
+               WHERE isin = ?1 AND basis = ?2 AND period_end = ?3";
+    let key = params![filing.isin.as_str(), filing.basis.code(), period_end];
+    Ok(tx.query_row(sql, key, |row| row.get(0))?)
+}
+
+fn insert(
+    tx: &Transaction,
+    filing: &FilingRecord,
+    period_end: &str,
+    version: u32,
+) -> Result<i64, StoreError> {
+    let source = &filing.source;
+    tx.execute(
+        "INSERT INTO source_file (kind, file_name, sha256, byte_len, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            source.kind.code(),
+            source.file_name,
+            source.sha256,
+            i64::try_from(source.byte_len).unwrap_or(i64::MAX),
+            source.fetched_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+        ],
+    )?;
+    let source_file_id = tx.last_insert_rowid();
+
+    tx.execute(
+        "INSERT INTO company (isin, name, symbol, entity_kind) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (isin) DO NOTHING",
+        params![
+            filing.isin.as_str(),
+            filing.company_name,
+            filing.symbol,
+            filing.entity_kind.code(),
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO filing (source_file_id, isin, isin_origin, basis, standard, audited,
+             period_start, period_end, filed_date, filed_time, filed_origin, version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            source_file_id,
+            filing.isin.as_str(),
+            filing.isin_origin.code(),
+            filing.basis.code(),
+            filing.standard.code(),
+            filing.audited,
+            filing.period.start().map(|d| d.to_string()),
+            period_end,
+            filing.filed.date.to_string(),
+            filing.filed.time.map(|t| t.format("%H:%M:%S").to_string()),
+            filing.filed.origin.code(),
+            version,
+        ],
+    )?;
+    let filing_id = tx.last_insert_rowid();
+
+    let mut add_figure = tx.prepare_cached(
+        "INSERT INTO figure (filing_id, metric, period_start, period_end, value, currency, tag)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for figure in &filing.figures {
+        add_figure.execute(params![
+            filing_id,
+            figure.metric.code(),
+            figure.period.start().map(|d| d.to_string()),
+            figure.period.end().to_string(),
+            figure.value.to_string(),
+            figure.currency.as_str(),
+            figure.tag,
+        ])?;
+    }
+    let mut add_held = tx.prepare_cached(
+        "INSERT INTO held_fact (filing_id, metric, tag, reason) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for held in &filing.held {
+        add_held.execute(params![
+            filing_id,
+            held.metric.code(),
+            held.tag,
+            held.reason
+        ])?;
+    }
+    Ok(filing_id)
+}
+
+/// The company's name, symbol and kind follow its most recent filing, whatever
+/// order the files are imported in.
+fn refresh_company(
+    tx: &Transaction,
+    filing: &FilingRecord,
+    filing_id: i64,
+) -> Result<(), StoreError> {
+    let newest: i64 = tx.query_row(
+        "SELECT id FROM filing WHERE isin = ?1
+         ORDER BY filed_date DESC, COALESCE(filed_time, '') DESC, id DESC LIMIT 1",
+        [filing.isin.as_str()],
+        |row| row.get(0),
+    )?;
+    if newest == filing_id {
+        tx.execute(
+            "UPDATE company SET name = ?2, symbol = COALESCE(?3, symbol), entity_kind = ?4
+             WHERE isin = ?1",
+            params![
+                filing.isin.as_str(),
+                filing.company_name,
+                filing.symbol,
+                filing.entity_kind.code(),
+            ],
+        )?;
+    }
+    Ok(())
+}

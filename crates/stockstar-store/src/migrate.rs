@@ -1,0 +1,22 @@
+use rusqlite::Connection;
+
+use crate::StoreError;
+
+/// Applied in order. Never edit one that has been released; add another.
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_filings.sql")];
+
+pub(crate) fn run(db: &mut Connection) -> Result<(), StoreError> {
+    // An immediate transaction stops two programs from upgrading at once.
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let done: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let known = MIGRATIONS.len() as u32;
+    if done > known {
+        return Err(StoreError::TooNew { found: done, known });
+    }
+    for sql in &MIGRATIONS[done as usize..] {
+        tx.execute_batch(sql)?;
+    }
+    tx.pragma_update(None, "user_version", known)?;
+    tx.commit()?;
+    Ok(())
+}
