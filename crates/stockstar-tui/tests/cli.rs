@@ -216,3 +216,18 @@ fn export_writes_the_files_that_were_asked_for() {
     let (ok, text) = desk.run(&["export", "UNKNOWN", "--offline", "--to", to], None);
     assert!(!ok && text.contains("is not stored"), "{text}");
 }
+
+#[test]
+fn the_help_starts_with_the_logo() {
+    let desk = Desk::new();
+    let (ok, help) = desk.run(&["--help"], None);
+    assert!(ok, "{help}");
+    // Without a command there is the same help.
+    let (ok, alone) = desk.run(&[], None);
+    assert!(!ok);
+    assert_eq!(alone, help);
+    assert!(help.starts_with("  ▄█▀▀▀"), "{help}");
+    assert!(help.contains("\nStock⭐ "), "{help}");
+    // No colours, as this is not a terminal.
+    assert!(!help.contains('\u{1b}'), "{help}");
+}

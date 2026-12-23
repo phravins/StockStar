@@ -3,6 +3,7 @@
 
 mod commands;
 mod format;
+mod logo;
 mod sync;
 
 #[cfg(test)]
@@ -24,9 +25,14 @@ use stockstar_core::{Basis, Isin, parse_date};
 use stockstar_sources::{india::ResultsForm, upstox::Upstox};
 use stockstar_store::Store;
 
-/// Rates listed companies using only data whose source can be traced.
 #[derive(Parser)]
-#[command(name = "stockstar", version)]
+#[command(
+    name = "stockstar",
+    version,
+    about = logo::ABOUT,
+    before_help = logo::LOGO,
+    after_help = logo::FIRST_STEPS
+)]
 struct Cli {
     /// The database file [default: stockstar.db in your data folder]
     #[arg(long, global = true, env = "STOCKSTAR_DB", value_name = "FILE")]
