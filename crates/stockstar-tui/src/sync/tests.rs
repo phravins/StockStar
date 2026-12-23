@@ -9,10 +9,12 @@ use std::{
     time::Duration,
 };
 
+use flate2::{Compression, write::GzEncoder};
+
 use super::*;
 use crate::{
     ImportArgs,
-    commands::{import, prices},
+    commands::{import, prices, shares},
     fake_server::FakeServer,
 };
 
@@ -29,6 +31,10 @@ struct Desk {
     store: Store,
     server: FakeServer,
     market: Market,
+    /// The prices on BSE, which does not know the share while there are none.
+    bse: Market,
+    /// Days with a price on which the market was closed.
+    closed: Arc<Mutex<BTreeSet<Date>>>,
     /// The HTTP status of the answers.
     status: Arc<AtomicU16>,
 }
@@ -54,21 +60,58 @@ fn candles(market: &BTreeMap<Date, String>, path: &str) -> String {
     )
 }
 
+/// A list with the company and one more share.
+fn share_list() -> Vec<u8> {
+    let entry = |segment: &str, isin: &str, symbol: &str| {
+        format!(
+            r#"{{"segment":"{segment}","isin":"{isin}","trading_symbol":"{symbol}","name":"{symbol} LTD"}}"#
+        )
+    };
+    let list = [
+        entry("NSE_EQ", "INE0SYNTH010", "EXAMPLEIND"),
+        entry("NSE_EQ", "INE002A01018", "ANOTHER"),
+        entry("BSE_EQ", "INE0SYNTH010", "EXAMPLEIND"),
+    ];
+    let mut packed = GzEncoder::new(Vec::new(), Compression::fast());
+    write!(packed, "[{}]", list.join(",")).unwrap();
+    packed.finish().unwrap()
+}
+
 impl Desk {
     async fn new(prices: &[(&str, &str)]) -> Self {
         let market: Market = Arc::default();
         let status = Arc::new(AtomicU16::new(200));
+        let (bse, closed) = (Market::default(), Arc::<Mutex<BTreeSet<Date>>>::default());
         let (shared, code) = (Arc::clone(&market), Arc::clone(&status));
-        let server = FakeServer::start(move |path| match code.load(Ordering::SeqCst) {
-            200 if path.contains("INE0SYNTH010") => (200, candles(&shared.lock().unwrap(), path)),
-            200 => (400, UNKNOWN.to_owned()),
-            code => (code, String::new()),
+        let (other, shut) = (Arc::clone(&bse), Arc::clone(&closed));
+        let server = FakeServer::start(move |path| {
+            let status = code.load(Ordering::SeqCst);
+            if status != 200 {
+                return (status, Vec::new());
+            }
+            let (nse, bse) = (shared.lock().unwrap(), other.lock().unwrap());
+            let body = if path.contains("/instruments/") {
+                return (200, share_list());
+            } else if path.contains("NSE_INDEX") {
+                let mut open = nse.clone();
+                open.retain(|day, _| !shut.lock().unwrap().contains(day));
+                candles(&open, path)
+            } else if path.contains("NSE_EQ%7CINE0SYNTH010") {
+                candles(&nse, path)
+            } else if path.contains("BSE_EQ%7CINE0SYNTH010") && !bse.is_empty() {
+                candles(&bse, path)
+            } else {
+                return (400, UNKNOWN.into());
+            };
+            (200, body.into())
         })
         .await;
         let mut desk = Self {
             store: Store::open_in_memory().unwrap(),
             server,
             market,
+            bse,
+            closed,
             status,
         };
         desk.import("INDAS_1_25042025183000_WEB.xml", COMPANY, None);
@@ -103,23 +146,24 @@ impl Desk {
         let upstox = Upstox::for_tests(&self.server.address, Duration::from_millis(1)).unwrap();
         let (now, from) = (now.parse().unwrap(), from.map(day));
         let mut out = Vec::new();
-        let outcome = prices::fetch(&mut self.store, upstox, &[], from, now, &mut out).await;
+        let outcome = prices::fetch(&mut self.store, upstox, &[], false, from, now, &mut out).await;
         (outcome.unwrap(), String::from_utf8(out).unwrap())
     }
 
-    /// The day ranges that were asked for since the last call.
+    /// The day ranges that were asked for on NSE since the last call.
     fn asked(&self) -> Vec<String> {
-        self.server
-            .take_requests()
-            .iter()
-            .map(|path| range(path).join(" to "))
-            .collect()
+        let requests = self.server.take_requests();
+        let shares = requests.iter().filter(|path| path.contains("NSE_EQ%7C"));
+        shares.map(|path| range(path).join(" to ")).collect()
+    }
+
+    fn history(&self) -> PriceHistory {
+        let isin = "INE0SYNTH010".parse().unwrap();
+        self.store.price_history(&isin).unwrap().unwrap()
     }
 
     fn rescaled_on(&self) -> Option<String> {
-        let isin = "INE0SYNTH010".parse().unwrap();
-        let history = self.store.price_history(&isin).unwrap().unwrap();
-        history.rescaled_on.map(|day| day.to_string())
+        self.history().rescaled_on.map(|day| day.to_string())
     }
 
     fn stored(&self) -> Vec<String> {
@@ -162,19 +206,20 @@ async fn a_second_run_fetches_only_missing_days() {
     // On the same day nothing is missing, so nothing is sent.
     let (outcome, text) = desk.fetch(THURSDAY, None).await;
     assert_eq!(outcome, Outcome::Good);
-    let expected = "EXAMPLEIND: 3 days stored, the last is 2025-06-04; up to date to 2025-06-04\n";
+    let expected = "EXAMPLEIND: 3 days stored, the last is 2025-06-04; up to date to 2025-06-04, \
+                    0 compared with BSE\n";
     assert_eq!(text, expected);
     assert!(desk.asked().is_empty());
 
-    // Two days later, only the days since the last stored one are asked for.
+    // Two days later, only a month before the last stored day is asked for.
     desk.trade(&[("2025-06-05", "98"), ("2025-06-06", "97")]);
     desk.fetch("2025-06-07T06:00:00Z", None).await;
-    assert_eq!(desk.asked(), ["2025-06-04 to 2025-06-06"]);
+    assert_eq!(desk.asked(), ["2025-06-01 to 2025-06-06"]);
     assert_eq!(desk.stored().len(), 5);
 
     // After the weekend one request finds no new prices, and is not repeated.
     desk.fetch("2025-06-09T06:00:00Z", None).await;
-    assert_eq!(desk.asked(), ["2025-06-06 to 2025-06-08"]);
+    assert_eq!(desk.asked(), ["2025-06-01 to 2025-06-08"]);
     desk.fetch("2025-06-09T07:00:00Z", None).await;
     assert!(desk.asked().is_empty());
 }
@@ -206,7 +251,7 @@ async fn earlier_days_can_be_added() {
     desk.fetch(THURSDAY, Some("2025-06-01")).await;
     desk.asked();
     desk.fetch(THURSDAY, Some("2025-05-28")).await;
-    assert_eq!(desk.asked(), ["2025-05-28 to 2025-06-02"]);
+    assert_eq!(desk.asked(), ["2025-05-28 to 2025-06-04"]);
     assert_eq!(desk.stored().len(), 4);
     // A later start than the stored one asks for nothing.
     desk.fetch(THURSDAY, Some("2025-06-03")).await;
@@ -228,10 +273,7 @@ async fn changed_history_is_fetched_again_in_full() {
     let (outcome, text) = desk.fetch(FRIDAY, None).await;
     assert_eq!(outcome, Outcome::Good);
     assert!(text.contains("past prices have changed"), "{text}");
-    assert_eq!(
-        desk.asked(),
-        ["2025-06-04 to 2025-06-05", "2025-06-01 to 2025-06-05"]
-    );
+    assert_eq!(desk.asked(), ["2025-06-01 to 2025-06-05"]);
     let expected = [
         "2025-06-02 50",
         "2025-06-03 50.75",
@@ -304,11 +346,144 @@ async fn one_unknown_company_does_not_stop_the_others() {
     let (outcome, text) = desk.fetch(THURSDAY, Some("2025-06-01")).await;
     assert_eq!(outcome, Outcome::Problems);
     assert!(
-        text.contains("EXAMPLEBNK: Upstox knows no NSE share with this ISIN"),
+        text.contains("EXAMPLEBNK: Upstox knows no share with this ISIN"),
         "{text}"
     );
     assert!(
         text.contains("EXAMPLEIND: 3 days stored, the last is 2025-06-04"),
         "{text}"
+    );
+}
+
+/// The same closing price on so many days in a row.
+fn steady(first: &str, count: i32, close: &str) -> Vec<(Date, String)> {
+    let days = day(first).series(1.day()).take(count as usize);
+    days.map(|day| (day, close.to_owned())).collect()
+}
+
+#[tokio::test]
+async fn only_the_ends_of_a_long_history_are_asked_for() {
+    let mut desk = Desk::new(&[]).await;
+    let days = steady("2025-01-01", 155, "100");
+    desk.market.lock().unwrap().extend(days);
+    desk.fetch(THURSDAY, Some("2025-01-01")).await;
+    desk.trade(&[("2024-12-31", "100"), ("2025-06-05", "100")]);
+    desk.asked();
+    let (_, text) = desk.fetch(FRIDAY, Some("2024-12-30")).await;
+    assert_eq!(
+        desk.asked(),
+        ["2024-12-30 to 2025-01-31", "2025-05-05 to 2025-06-05"]
+    );
+    assert_eq!(desk.history().days, 157, "{text}");
+}
+
+#[tokio::test]
+async fn a_price_from_a_day_without_trading_is_held_back() {
+    let mut desk = Desk::new(&THREE_DAYS).await;
+    desk.closed.lock().unwrap().insert(day("2025-06-03"));
+    let (outcome, text) = desk.fetch(THURSDAY, Some("2025-06-01")).await;
+    assert_eq!(outcome, Outcome::Good);
+    assert!(
+        text.contains("1 day held back, from 2025-06-03: NSE was closed"),
+        "{text}"
+    );
+    assert_eq!(desk.stored(), ["2025-06-02 100", "2025-06-04 99.05"]);
+}
+
+/// The calendar can come later than the prices of the last day.
+#[tokio::test]
+async fn the_last_day_does_not_wait_for_the_calendar() {
+    let mut desk = Desk::new(&THREE_DAYS).await;
+    desk.closed.lock().unwrap().insert(day("2025-06-04"));
+    desk.fetch(THURSDAY, Some("2025-06-01")).await;
+    assert_eq!(desk.stored().len(), 3);
+}
+
+/// Prices that are doubled on NSE for some weeks, as for a real share in 2022.
+#[tokio::test]
+async fn prices_on_a_wrong_scale_are_held_back_until_they_are_right() {
+    let mut desk = Desk::new(&[]).await;
+    let right = steady("2025-05-20", 16, "50");
+    let mut wrong = right.clone();
+    for (_, close) in &mut wrong[4..14] {
+        "100".clone_into(close);
+    }
+    desk.bse.lock().unwrap().extend(right.clone());
+    desk.market.lock().unwrap().extend(wrong);
+    let (outcome, text) = desk.fetch(THURSDAY, Some("2025-05-20")).await;
+    assert_eq!(outcome, Outcome::Good);
+    assert!(
+        text.contains(
+            "10 days held back, from 2025-05-24: the close of 100 is on a wrong scale: it was 50 on BSE"
+        ),
+        "{text}"
+    );
+    let history = desk.history();
+    assert_eq!((history.days, history.compared_days), (6, 6));
+    assert_eq!((history.held.len(), history.missing_days), (10, 0));
+
+    // Upstox corrects them, and the next run judges every day again.
+    desk.market.lock().unwrap().extend(right);
+    desk.trade(&[("2025-06-05", "50")]);
+    desk.bse
+        .lock()
+        .unwrap()
+        .insert(day("2025-06-05"), "50".into());
+    desk.asked();
+    desk.fetch(FRIDAY, None).await;
+    assert_eq!(desk.asked(), ["2025-05-20 to 2025-06-05"]);
+    let history = desk.history();
+    assert_eq!((history.days, history.compared_days), (17, 17));
+    assert_eq!(history.held, []);
+}
+
+#[tokio::test]
+async fn a_price_far_from_bse_is_kept_and_named() {
+    let mut desk = Desk::new(&THREE_DAYS).await;
+    desk.bse.lock().unwrap().extend([
+        (day("2025-06-02"), "100".to_owned()),
+        (day("2025-06-04"), "120".to_owned()),
+    ]);
+    let (_, text) = desk.fetch(THURSDAY, Some("2025-06-01")).await;
+    assert!(
+        text.contains("1 day far from the price on BSE, from 2025-06-04: 99.05 here and 120 there"),
+        "{text}"
+    );
+    let history = desk.history();
+    assert_eq!((history.days, history.compared_days), (3, 2));
+    assert_eq!(history.disputed.len(), 1);
+}
+
+#[tokio::test]
+async fn any_share_on_the_list_can_be_searched_and_fetched() {
+    let mut desk = Desk::new(&THREE_DAYS).await;
+    let upstox = || Upstox::for_tests(&desk.server.address, Duration::from_millis(1)).unwrap();
+    let (first, second, third) = (upstox(), upstox(), upstox());
+    let now = THURSDAY.parse().unwrap();
+    let mut out = Vec::new();
+    let found = shares::search(&mut desk.store, &first, "another", now, &mut out).await;
+    assert_eq!(found.unwrap(), Outcome::Good);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("ANOTHER       INE002A01018  NSE "), "{text}");
+
+    // The share without prices is named, and the others are still fetched.
+    let from = Some(day("2025-06-01"));
+    let mut out = Vec::new();
+    let all = prices::fetch(&mut desk.store, second, &[], true, from, now, &mut out).await;
+    assert_eq!(all.unwrap(), Outcome::Problems);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("ANOTHER: Upstox knows no share"), "{text}");
+    assert!(
+        text.contains("1 shares brought up to date, 1 not"),
+        "{text}"
+    );
+    assert_eq!(desk.stored().len(), 3);
+
+    let (names, mut out) = (["ANOTHE".to_owned()], Vec::new());
+    let unknown = prices::fetch(&mut desk.store, third, &names, false, None, now, &mut out);
+    let error = unknown.await.unwrap_err().to_string();
+    assert!(
+        error.contains("did you mean ANOTHER (ANOTHER LTD)?"),
+        "{error}"
     );
 }

@@ -119,6 +119,37 @@ fn one_bad_file_does_not_stop_the_others() {
 }
 
 #[test]
+fn a_whole_folder_can_be_imported() {
+    let desk = Desk::new();
+    desk.file("INDAS_1_25042025183000_WEB.xml", COMPANY);
+    desk.file("holiday.xml", "<photos/>");
+    desk.file("notes.txt", "nothing");
+    let folder = desk.dir.path().to_owned();
+    let (ok, text) = desk.run(&["import"], Some(&folder));
+    assert!(ok, "{text}");
+    assert!(text.contains("2 XML files"), "{text}");
+    assert!(
+        text.contains("1 files imported, 0 were already stored, 1 are not results"),
+        "{text}"
+    );
+    let (ok, text) = desk.run(&["import"], Some(&folder));
+    assert!(
+        ok && text.contains("0 files imported, 1 were already stored"),
+        "{text}"
+    );
+
+    let (ok, text) = desk.run(&["results", "exampleind"], None);
+    assert!(ok, "{text}");
+    for part in [
+        "stored   quarter to 31 March 2025, Consolidated, filed 2025-04-25",
+        "MISSING  quarter to 31 March 2026",
+        "financial-results?symbol=EXAMPLEIND",
+    ] {
+        assert!(text.contains(part), "{part} is not in\n{text}");
+    }
+}
+
+#[test]
 fn raw_inspection_works_on_files_that_cannot_be_imported() {
     let desk = Desk::new();
     let unknown = desk.file("x.xml", &COMPANY.replace("NatureOfReport", "KindOfReport"));
@@ -138,7 +169,7 @@ fn raw_inspection_works_on_files_that_cannot_be_imported() {
 fn rate_says_what_is_missing() {
     let desk = Desk::new();
     let (ok, text) = desk.run(&["rate"], None);
-    assert!(ok && text.contains("No companies yet"), "{text}");
+    assert!(ok && text.contains("No results are stored yet"), "{text}");
     let filing = desk.file("INDAS_1_25042025183000_WEB.xml", COMPANY);
     desk.run(&["import"], Some(&filing));
     let (ok, text) = desk.run(&["rate", "exampleind"], None);

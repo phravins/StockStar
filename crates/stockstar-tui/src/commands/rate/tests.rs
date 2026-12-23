@@ -120,6 +120,8 @@ fn trade(store: &mut Store) {
         }],
         replace: false,
         rescaled_on: None,
+        compared: Default::default(),
+        disputed: Vec::new(),
     };
     store.save_prices(&ISIN.parse().unwrap(), &update).unwrap();
 }

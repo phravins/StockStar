@@ -1,28 +1,67 @@
-use std::{io::Write, path::Path};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
-use stockstar_sources::{LocalFile, india::ResultsFile};
+use stockstar_core::IsinOrigin;
+use stockstar_sources::{
+    LocalFile,
+    india::{ImportError, ResultsFile},
+};
 use stockstar_store::{Saved, Store};
 
 use crate::{ImportArgs, Outcome};
 
 pub fn run(store: &mut Store, args: ImportArgs, out: &mut impl Write) -> Result<Outcome> {
+    let paths = match args.files.as_slice() {
+        [] => vec![downloads()?],
+        files => files.to_vec(),
+    };
+    let mut files = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let found = xml_files(&path)?;
+            writeln!(out, "{}: {} XML files", path.display(), found.len())?;
+            files.extend(found.into_iter().map(|file| (file, true)));
+        } else {
+            files.push((path, false));
+        }
+    }
     ensure!(
-        args.filed.is_none() || args.files.len() == 1,
+        args.filed.is_none() || files.len() == 1,
         "--filed applies to one file; import the files one at a time"
     );
-    let mut failed = 0_usize;
-    for path in &args.files {
-        writeln!(out, "{}", path.display())?;
-        if let Err(error) = import_one(store, path, &args, out) {
-            // A closed output ends the run; a bad file does not stop the rest.
-            if error.is::<std::io::Error>() {
-                return Err(error);
+    let (mut stored, mut known, mut other, mut failed) = (0_usize, 0_usize, 0_usize, 0_usize);
+    for (path, from_folder) in &files {
+        let mut account = Vec::new();
+        let result = import_one(store, path, &args, &mut account);
+        // A folder holds other files too, and ones from an earlier run.
+        match &result {
+            Ok(Imported::Known) if *from_folder => known += 1,
+            Err(error) if *from_folder && is_no_result(error) => other += 1,
+            _ => {
+                writeln!(out, "{}", path.display())?;
+                out.write_all(&account)?;
+                match result {
+                    Ok(_) => stored += 1,
+                    Err(error) => {
+                        failed += 1;
+                        writeln!(out, "  not imported: {error:#}")?;
+                    }
+                }
             }
-            failed += 1;
-            writeln!(out, "  not imported: {error:#}")?;
         }
+    }
+    if known + other > 0 || files.is_empty() {
+        writeln!(
+            out,
+            "\n{stored} files imported, {known} were already stored, {other} are not results"
+        )?;
+    }
+    if files.is_empty() {
+        writeln!(out, "Get results files with: stockstar results SYMBOL")?;
     }
     if failed == 0 {
         return Ok(Outcome::Good);
@@ -30,9 +69,47 @@ pub fn run(store: &mut Store, args: ImportArgs, out: &mut impl Write) -> Result<
     writeln!(
         out,
         "\n{failed} of {} files were not imported.",
-        args.files.len()
+        files.len()
     )?;
     Ok(Outcome::Problems)
+}
+
+fn downloads() -> Result<PathBuf> {
+    let dirs = directories::UserDirs::new();
+    let folder = dirs.as_ref().and_then(|dirs| dirs.download_dir());
+    let folder = folder.context("cannot find your Downloads folder; name the files or a folder")?;
+    Ok(folder.to_owned())
+}
+
+fn xml_files(folder: &Path) -> Result<Vec<PathBuf>> {
+    let entries = folder
+        .read_dir()
+        .with_context(|| format!("cannot read {}", folder.display()))?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        let is_xml = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"));
+        if is_xml && path.is_file() {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn is_no_result(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(ImportError::NotResults(_) | ImportError::Xbrl(_))
+    )
+}
+
+enum Imported {
+    Stored,
+    /// The same file is already there.
+    Known,
 }
 
 fn import_one(
@@ -40,11 +117,18 @@ fn import_one(
     path: &Path,
     args: &ImportArgs,
     out: &mut impl Write,
-) -> Result<()> {
+) -> Result<Imported> {
     let file = LocalFile::read(path).context("cannot use this file")?;
     let results = ResultsFile::parse(&file, args.form)?;
     let (form, warnings) = (results.form, results.warnings.clone());
-    let record = results.into_record(&file, args.isin.clone(), args.filed, Timestamp::now())?;
+    let given = args.isin.clone().map(|isin| (isin, IsinOrigin::User));
+    let isin = match (&results.isin, given, &results.symbol) {
+        (None, None, Some(symbol)) => store
+            .listing(symbol)?
+            .map(|share| (share.isin, IsinOrigin::Listing)),
+        (_, given, _) => given,
+    };
+    let record = results.into_record(&file, isin, args.filed, Timestamp::now())?;
 
     match store.save_filing(&record, args.replace)? {
         Saved::AlreadyStored { isin, version } => {
@@ -53,7 +137,7 @@ fn import_one(
                 "  already stored for {isin} as version {version}; nothing changed"
             )?;
             writeln!(out, "  use --replace to read it again")?;
-            return Ok(());
+            return Ok(Imported::Known);
         }
         Saved::Stored { version } => write!(out, "  stored as version {version}: ")?,
         Saved::Replaced { version } => write!(out, "  read again as version {version}: ")?,
@@ -86,5 +170,5 @@ fn import_one(
             held.reason
         )?;
     }
-    Ok(())
+    Ok(Imported::Stored)
 }

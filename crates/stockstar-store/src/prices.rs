@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
+
 use jiff::{Timestamp, civil::Date};
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
-use stockstar_core::{DailyBar, HeldBar, Isin, PriceFetch, SourceKind};
+use stockstar_core::{DailyBar, Disputed, HeldBar, Isin, PriceFetch, SourceKind};
 
 use crate::{
     Store, StoreError,
@@ -20,6 +22,12 @@ pub struct PriceHistory {
     /// When past prices were last found to be on a new scale, as after a bonus.
     pub rescaled_on: Option<Date>,
     pub held: Vec<HeldBar>,
+    /// How many of the days had a price on BSE to compare with.
+    pub compared_days: u32,
+    pub disputed: Vec<Disputed>,
+    /// Days between the first and the last price on which the market was open
+    /// and this share has no price, usually because nobody traded it.
+    pub missing_days: u32,
 }
 
 /// New prices for one company, saved together or not at all.
@@ -33,6 +41,9 @@ pub struct PriceUpdate {
     pub replace: bool,
     /// The day on which the prices were found to be on a new scale, if they were.
     pub rescaled_on: Option<Date>,
+    /// The days that had a price on BSE to compare with.
+    pub compared: BTreeSet<Date>,
+    pub disputed: Vec<Disputed>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,18 +56,22 @@ pub struct StoredBar {
 
 impl Store {
     pub fn price_history(&self, isin: &Isin) -> Result<Option<PriceHistory>, StoreError> {
-        let sql = "SELECT asked_from, asked_to, rescaled_on,
-                       (SELECT COUNT(*) FROM price_bar b WHERE b.isin = h.isin)
-                   FROM price_history h WHERE isin = ?1";
+        let sql =
+            "SELECT asked_from, asked_to, rescaled_on, COUNT(b.day), COUNT(NULLIF(b.compared, 0))
+                   FROM price_history h LEFT JOIN price_bar b ON b.isin = h.isin
+                   WHERE h.isin = ?1 GROUP BY h.isin";
         let history = self.db.query_row(sql, [isin.as_str()], |row| {
             Ok(PriceHistory {
                 asked_from: parsed(row, 0)?,
                 asked_to: parsed(row, 1)?,
                 rescaled_on: parsed_or_null(row, 2)?,
                 days: row.get(3)?,
+                compared_days: row.get(4)?,
                 first: None,
                 last: None,
                 held: Vec::new(),
+                disputed: Vec::new(),
+                missing_days: 0,
             })
         });
         let Some(mut history) = history.optional()? else {
@@ -74,6 +89,21 @@ impl Store {
             })
         })?;
         history.held = rows.collect::<Result<_, _>>()?;
+        let mut disputed = self.db.prepare_cached(
+            "SELECT day, close, other_close FROM disputed_day WHERE isin = ?1 ORDER BY day",
+        )?;
+        let rows = disputed.query_map([isin.as_str()], |row| {
+            Ok(Disputed {
+                day: parsed(row, 0)?,
+                close: parsed(row, 1)?,
+                other_close: parsed(row, 2)?,
+            })
+        })?;
+        history.disputed = rows.collect::<Result<_, _>>()?;
+        if let (Some(first), Some(last)) = (&history.first, &history.last) {
+            let (open, held) = self.count_market_days(isin, first.day, last.day)?;
+            history.missing_days = open.saturating_sub(history.days + held);
+        }
         Ok(Some(history))
     }
 
@@ -151,14 +181,31 @@ impl Store {
             ],
         )?;
         for fetch in &update.fetches {
-            insert_fetch(&tx, isin, fetch)?;
+            insert_fetch(&tx, isin, fetch, &update.compared)?;
+        }
+        for day in &update.disputed {
+            tx.execute(
+                "INSERT INTO disputed_day (isin, day, close, other_close) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (isin, day) DO NOTHING",
+                params![
+                    isin.as_str(),
+                    day.day.to_string(),
+                    day.close.to_string(),
+                    day.other_close.to_string()
+                ],
+            )?;
         }
         tx.commit()?;
         Ok(())
     }
 }
 
-fn insert_fetch(tx: &Transaction, isin: &Isin, fetch: &PriceFetch) -> Result<(), StoreError> {
+fn insert_fetch(
+    tx: &Transaction,
+    isin: &Isin,
+    fetch: &PriceFetch,
+    compared: &BTreeSet<Date>,
+) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO price_fetch (isin, source, first_day, last_day, sha256, byte_len, fetched_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -173,11 +220,23 @@ fn insert_fetch(tx: &Transaction, isin: &Isin, fetch: &PriceFetch) -> Result<(),
         ],
     )?;
     let fetch_id = tx.last_insert_rowid();
+    // What was wrong with these days is judged again.
+    for table in ["held_bar", "disputed_day"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE isin = ?1 AND day BETWEEN ?2 AND ?3"),
+            params![
+                isin.as_str(),
+                fetch.first_day.to_string(),
+                fetch.last_day.to_string()
+            ],
+        )?;
+    }
     // A day that is already stored keeps its first source; the caller has
     // checked that its prices are the same.
     let mut add_bar = tx.prepare_cached(
-        "INSERT INTO price_bar (isin, day, open, high, low, close, volume, fetch_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (isin, day) DO NOTHING",
+        "INSERT INTO price_bar (isin, day, open, high, low, close, volume, fetch_id, compared)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (isin, day) DO UPDATE SET compared = MAX(compared, excluded.compared)",
     )?;
     for bar in &fetch.bars {
         add_bar.execute(params![
@@ -189,13 +248,16 @@ fn insert_fetch(tx: &Transaction, isin: &Isin, fetch: &PriceFetch) -> Result<(),
             bar.close.to_string(),
             i64::try_from(bar.volume).unwrap_or(i64::MAX),
             fetch_id,
+            compared.contains(&bar.day),
         ])?;
     }
+    let mut remove = tx.prepare_cached("DELETE FROM price_bar WHERE isin = ?1 AND day = ?2")?;
     let mut add_held = tx.prepare_cached(
         "INSERT INTO held_bar (isin, day, reason, fetch_id) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (isin, day) DO NOTHING",
     )?;
     for held in &fetch.held {
+        remove.execute([isin.as_str(), &held.day.to_string()])?;
         add_held.execute(params![
             isin.as_str(),
             held.day.to_string(),

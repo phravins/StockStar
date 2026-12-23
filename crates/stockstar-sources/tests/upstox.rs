@@ -11,7 +11,7 @@ use std::{
 use fake_server::FakeServer;
 use jiff::civil::Date;
 use stockstar_core::{Isin, PriceFetch};
-use stockstar_sources::upstox::{Upstox, UpstoxError};
+use stockstar_sources::upstox::{Exchange, Upstox, UpstoxError};
 
 const NO_PRICES: &str = r#"{"status":"success","data":{"candles":[]}}"#;
 const NO_GAP: Duration = Duration::from_millis(1);
@@ -30,7 +30,9 @@ async fn prices(
     [first, last]: [&str; 2],
 ) -> Result<Vec<PriceFetch>, UpstoxError> {
     let upstox = Upstox::for_tests(&server.address, gap).unwrap();
-    upstox.daily_prices(&share(), day(first), day(last)).await
+    upstox
+        .daily_prices(Exchange::Nse, &share(), day(first), day(last))
+        .await
 }
 
 const TWO_DAYS: [&str; 2] = ["2025-01-01", "2025-01-02"];
@@ -89,15 +91,15 @@ async fn long_ranges_are_paged_and_rate_limited() {
 async fn a_busy_server_is_asked_again_but_not_for_ever() {
     let count = AtomicU32::new(0);
     let server = FakeServer::start(move |_| match count.fetch_add(1, Ordering::SeqCst) {
-        0 => (429, String::new()),
-        1 => (503, String::new()),
+        0 => (429, Vec::new()),
+        1 => (503, Vec::new()),
         _ => (200, NO_PRICES.into()),
     })
     .await;
     assert!(prices(&server, NO_GAP, TWO_DAYS).await.is_ok());
     assert_eq!(server.take_requests().len(), 3);
 
-    let server = FakeServer::start(|_| (503, String::new())).await;
+    let server = FakeServer::start(|_| (503, Vec::new())).await;
     assert_eq!(
         prices(&server, NO_GAP, TWO_DAYS).await,
         Err(UpstoxError::Unavailable(503))
@@ -135,7 +137,7 @@ async fn refusals_are_not_repeated() {
 async fn other_addresses_must_use_https() {
     let upstox = Upstox::for_tests("http://api.upstox.com", NO_GAP).unwrap();
     let result = upstox
-        .daily_prices(&share(), day(TWO_DAYS[0]), day(TWO_DAYS[1]))
+        .daily_prices(Exchange::Nse, &share(), day(TWO_DAYS[0]), day(TWO_DAYS[1]))
         .await;
     assert!(matches!(result, Err(UpstoxError::Network(_))));
 }

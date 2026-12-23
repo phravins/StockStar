@@ -107,10 +107,18 @@ fn identity(used: &[&StoredFigure]) -> Outcome {
     }
     let typed = used.iter().filter(|f| f.isin_origin == IsinOrigin::User);
     let typed = listed(typed.map(|f| &f.file_name));
-    if typed.is_empty() {
-        return (Passed, "every filing states the ISIN of the prices".into());
+    if !typed.is_empty() {
+        return (Flagged, format!("the ISIN was entered by you for {typed}"));
     }
-    (Flagged, format!("the ISIN was entered by you for {typed}"))
+    let any = |origin| used.iter().any(|f| f.isin_origin == origin);
+    let detail = if any(IsinOrigin::Listing) {
+        "the ISIN of the prices was looked up by the symbol in the filings"
+    } else if any(IsinOrigin::Former) {
+        "the share has a new ISIN since some of the filings, as after a split"
+    } else {
+        "every filing states the ISIN of the prices"
+    };
+    (Passed, detail.into())
 }
 
 /// The store gives the figures of one basis at a time, so this also makes sure
@@ -252,7 +260,14 @@ fn shares(facts: &Facts) -> Outcome {
         let counted = facts.share_count_day()?;
         facts.shares_on(counted)?;
         let day = Period::Instant(counted);
-        let filed = facts.figure(Metric::PaidUpEquity, day)?.filed.date;
+        let paid_up = facts.figure(Metric::PaidUpEquity, day)?;
+        let filed = paid_up.filed.date;
+        if paid_up.isin_origin == IsinOrigin::Former {
+            return Err(format!(
+                "the share has a new ISIN, as after a split, and the last results with the number \
+                 of shares, filed on {filed}, are from before that"
+            ));
+        }
         if let Some(rescaled) = facts.evidence.rescaled_on.filter(|day| *day > filed) {
             return Err(format!(
                 "past prices changed on {rescaled}, as after a bonus, and the last results with the \

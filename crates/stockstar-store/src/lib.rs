@@ -2,6 +2,7 @@
 //! value comes back with the file, date and version it was taken from.
 
 mod error;
+mod listings;
 mod migrate;
 mod prices;
 mod read;

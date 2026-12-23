@@ -17,10 +17,11 @@ pub struct CompanySummary {
     pub isin: Isin,
     pub name: String,
     pub symbol: Option<String>,
-    pub entity_kind: EntityKind,
+    /// Known only once results are imported.
+    pub entity_kind: Option<EntityKind>,
     pub filings: u32,
     /// The end of the latest period that any filing covers.
-    pub last_period_end: Date,
+    pub last_period_end: Option<Date>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +53,9 @@ impl Store {
 
     fn query_companies(&self, wanted: Option<String>) -> Result<Vec<CompanySummary>, StoreError> {
         let sql = "
-            SELECT c.isin, c.name, c.symbol, c.entity_kind, COUNT(*), MAX(f.period_end)
-            FROM company c JOIN filing f ON f.isin = c.isin
+            SELECT c.isin, c.name, c.symbol, NULLIF(c.entity_kind, 'unknown'),
+                COUNT(f.id), MAX(f.period_end)
+            FROM company c LEFT JOIN filing f ON f.isin = c.isin
             WHERE ?1 IS NULL OR c.isin = ?1 OR c.symbol = ?1
             GROUP BY c.isin ORDER BY c.name, c.isin";
         let mut statement = self.db.prepare_cached(sql)?;
@@ -62,9 +64,9 @@ impl Store {
                 isin: parsed(row, 0)?,
                 name: row.get(1)?,
                 symbol: row.get(2)?,
-                entity_kind: parsed(row, 3)?,
+                entity_kind: parsed_or_null(row, 3)?,
                 filings: row.get(4)?,
-                last_period_end: parsed(row, 5)?,
+                last_period_end: parsed_or_null(row, 5)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

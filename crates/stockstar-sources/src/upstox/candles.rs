@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use jiff::civil::{Date, Time};
 use rust_decimal::Decimal;
 use serde::{Deserialize, de::IgnoredAny};
@@ -21,7 +23,7 @@ struct Candle<'a>(
     #[serde(borrow)] &'a RawValue,
     #[serde(borrow)] &'a RawValue,
     #[serde(borrow)] &'a RawValue,
-    u64,
+    i64,
     IgnoredAny,
 );
 
@@ -35,6 +37,12 @@ impl Candles<'_> {
     ) -> Result<(Vec<DailyBar>, Vec<HeldBar>), UpstoxError> {
         let days = self.candles.into_iter().map(Candle::into_bar);
         let mut days = days.collect::<Result<Vec<_>, _>>()?;
+        let overflown: BTreeSet<Date> = days
+            .iter()
+            .filter(|(_, volume)| volume.is_none())
+            .map(|(bar, _)| bar.day)
+            .collect();
+        let mut days: Vec<DailyBar> = days.drain(..).map(|(bar, _)| bar).collect();
         // Upstox sends the newest day first.
         days.sort_by_key(|bar| bar.day);
         // Most shares have 31 December 2015 twice, with the same prices.
@@ -48,7 +56,11 @@ impl Candles<'_> {
         let mut bars = Vec::with_capacity(days.len());
         let mut held = Vec::new();
         for bar in days {
-            match bar.problem() {
+            // Real: a volume of more than two thousand million that ran over.
+            let overflown = overflown
+                .contains(&bar.day)
+                .then_some("the volume is negative");
+            match overflown.or(bar.problem()) {
                 None => bars.push(bar),
                 Some(reason) => held.push(HeldBar {
                     day: bar.day,
@@ -61,7 +73,8 @@ impl Candles<'_> {
 }
 
 impl Candle<'_> {
-    fn into_bar(self) -> Result<DailyBar, UpstoxError> {
+    /// Gives no volume when it is negative.
+    fn into_bar(self) -> Result<(DailyBar, Option<u64>), UpstoxError> {
         let Self(time, open, high, low, close, volume, _) = self;
         // A day is stamped with midnight in India or, in most histories from
         // 2016 to 2018, with the time of its first trade.
@@ -76,14 +89,16 @@ impl Candle<'_> {
                 .map(|price| price.normalize())
                 .map_err(|_| bad(format!("a price on {day} is not a plain number")))
         };
-        Ok(DailyBar {
+        let volume = u64::try_from(volume).ok();
+        let bar = DailyBar {
             day,
             open: price(open)?,
             high: price(high)?,
             low: price(low)?,
             close: price(close)?,
-            volume,
-        })
+            volume: volume.unwrap_or(0),
+        };
+        Ok((bar, volume))
     }
 }
 
@@ -131,6 +146,13 @@ mod tests {
         let days: Vec<_> = bars.iter().map(|bar| bar.day.to_string()).collect();
         assert_eq!(days, ["2025-04-01", "2025-04-02", "2025-04-03"]);
         assert_eq!(held, []);
+    }
+
+    #[test]
+    fn a_volume_that_ran_over_is_held() {
+        let (bars, held) = read(r#"["2025-04-01T00:00:00+05:30",9,9,9,9,-1798967296,0]"#).unwrap();
+        assert_eq!((bars.len(), held.len()), (0, 1));
+        assert_eq!(held[0].reason, "the volume is negative");
     }
 
     #[test]

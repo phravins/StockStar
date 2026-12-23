@@ -152,20 +152,20 @@ impl ResultsFile {
     }
 
     /// Ties the file to a company and a filing date, which are taken from the
-    /// file where it has them and from the user otherwise.
+    /// file where it has them, and otherwise from what is given here.
     pub fn into_record(
         self,
         file: &LocalFile,
-        isin: Option<Isin>,
+        isin: Option<(Isin, IsinOrigin)>,
         filed: Option<Date>,
         fetched_at: Timestamp,
     ) -> Result<FilingRecord, ImportError> {
         let (isin, isin_origin) = match (self.isin, isin) {
-            (Some(in_file), Some(given)) if in_file != given => {
+            (Some(in_file), Some((given, _))) if in_file != given => {
                 return Err(ImportError::IsinMismatch { in_file, given });
             }
             (Some(in_file), _) => (in_file, IsinOrigin::Filing),
-            (None, Some(given)) => (given, IsinOrigin::User),
+            (None, Some(given)) => given,
             (None, None) => return Err(ImportError::IsinMissing),
         };
         let filed = match (filed, self.uploaded) {

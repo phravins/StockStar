@@ -37,6 +37,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Say which results a rating of a company still needs, and where to get them
+    Results {
+        /// Symbol or ISIN
+        company: String,
+        /// Open the company's page on NSE in the browser
+        #[arg(long)]
+        open: bool,
+    },
     /// Import financial results (XBRL files) that you downloaded from NSE
     Import(ImportArgs),
     /// Show what a results file contains, without storing anything
@@ -48,6 +56,12 @@ enum Command {
         /// List every tag and value in the file, also when it cannot be imported
         #[arg(long, conflicts_with = "form")]
         raw: bool,
+    },
+    /// Find a share on NSE by its symbol, name or ISIN
+    Search {
+        /// One or more words, for example: tata steel
+        #[arg(required = true)]
+        text: Vec<String>,
     },
     /// List the stored companies
     Companies,
@@ -67,10 +81,13 @@ enum Command {
         /// ISIN or symbol
         company: String,
     },
-    /// Fetch the daily prices that are missing, from Upstox
+    /// Fetch the daily prices that are missing, and check them
     Fetch {
-        /// ISINs or symbols [default: every stored company]
+        /// Symbols or ISINs of any shares on NSE [default: every stored company]
         companies: Vec<String>,
+        /// Fetch every share on NSE, which takes about 100 minutes the first time
+        #[arg(long, conflicts_with = "companies")]
+        all: bool,
         /// Go back to this date [default: 10 years on the first fetch]
         #[arg(long, value_name = "YYYY-MM-DD", value_parser = date)]
         from: Option<Date>,
@@ -100,7 +117,7 @@ enum Command {
 
 #[derive(clap::Args)]
 struct ImportArgs {
-    #[arg(required = true)]
+    /// Files, or folders with files [default: your Downloads folder]
     files: Vec<PathBuf>,
     /// The company's ISIN, needed when the file does not state it
     #[arg(long)]
@@ -159,6 +176,17 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<Outcome> {
             file, raw: true, ..
         } => commands::inspect::raw(&file, out),
         Command::Inspect { file, form, .. } => commands::inspect::run(&file, form, out),
+        Command::Results { company, open } => {
+            let (mut store, now) = (open_store(db)?, Timestamp::now());
+            if store.find_companies(&company)?.is_empty() {
+                let upstox = Upstox::new()?;
+                wait(async {
+                    commands::shares::refresh(&mut store, &upstox, now, out).await?;
+                    Ok(Outcome::Good)
+                })?;
+            }
+            commands::results::needed(&store, &company, open, now, out)
+        }
         Command::Companies => commands::show::companies(&open_store(db)?, out),
         Command::Show {
             company,
@@ -166,10 +194,21 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<Outcome> {
             as_of,
         } => commands::show::figures(&open_store(db)?, &company, basis, as_of, out),
         Command::Filings { company } => commands::show::filings(&open_store(db)?, &company, out),
-        Command::Fetch { companies, from } => {
+        Command::Search { text } => {
+            let (mut store, upstox, now) = (open_store(db)?, Upstox::new()?, Timestamp::now());
+            let text = text.join(" ");
+            wait(commands::shares::search(
+                &mut store, &upstox, &text, now, out,
+            ))
+        }
+        Command::Fetch {
+            companies,
+            all,
+            from,
+        } => {
             let (mut store, upstox, now) = (open_store(db)?, Upstox::new()?, Timestamp::now());
             wait(commands::prices::fetch(
-                &mut store, upstox, &companies, from, now, out,
+                &mut store, upstox, &companies, all, from, now, out,
             ))
         }
         Command::Prices { company, days } => {

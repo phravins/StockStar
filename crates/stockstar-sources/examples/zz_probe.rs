@@ -1,6 +1,6 @@
 //! Checks that this computer can reach Upstox and that StockStar understands
-//! its answers, by reading ten years of prices of five large companies. It
-//! needs no account and stores nothing.
+//! its answers, by reading the list of shares and ten years of prices of
+//! five large companies. It needs no account and stores nothing.
 //!
 //! Run it with `cargo run -p stockstar-sources --example zz_probe`.
 
@@ -8,7 +8,7 @@ use std::error::Error;
 
 use jiff::{Timestamp, ToSpan};
 use stockstar_core::to_india_time;
-use stockstar_sources::upstox::Upstox;
+use stockstar_sources::upstox::{Exchange, Upstox};
 
 const COMPANIES: [(&str, &str); 5] = [
     ("Reliance Industries", "INE002A01018"),
@@ -23,8 +23,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let upstox = Upstox::new()?;
     let last = to_india_time(Timestamp::now()).date().yesterday()?;
     let first = last.checked_sub(10.years())?;
+    println!("{} shares on NSE", upstox.shares().await?.len());
     for (name, isin) in COMPANIES {
-        let fetches = upstox.daily_prices(&isin.parse()?, first, last).await?;
+        let isin = isin.parse()?;
+        let fetches = upstox
+            .daily_prices(Exchange::Nse, &isin, first, last)
+            .await?;
         let days: usize = fetches.iter().map(|fetch| fetch.bars.len()).sum();
         let held: usize = fetches.iter().map(|fetch| fetch.held.len()).sum();
         println!("{name}: {days} days, {held} held back");

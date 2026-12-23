@@ -1,9 +1,11 @@
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeSet;
+
 use jiff::civil::Date;
 use stockstar_core::{
     AccountingStandard, Basis, Currency, DailyBar, DateOrigin, EntityKind, Figure, FilingDate,
-    FilingRecord, HeldBar, HeldFact, Isin, IsinOrigin, Metric, PriceFetch, SourceKind,
+    FilingRecord, HeldBar, HeldFact, Isin, IsinOrigin, Listing, Metric, PriceFetch, SourceKind,
     SourceRecord,
 };
 use stockstar_store::{PriceUpdate, Saved, Store, StoreError};
@@ -228,7 +230,7 @@ fn replacing_corrects_a_wrong_isin_or_layout() {
     assert_eq!(companies.len(), 1);
     assert_eq!(
         (companies[0].isin.as_str(), companies[0].entity_kind),
-        (COMPANY, EntityKind::Nbfc)
+        (COMPANY, Some(EntityKind::Nbfc))
     );
     assert_eq!(
         store
@@ -327,6 +329,8 @@ fn prices(first: &str, last: &str, bars: &[(&str, &str)]) -> PriceUpdate {
             bars: bars.collect(),
             held: Vec::new(),
         }],
+        compared: BTreeSet::new(),
+        disputed: Vec::new(),
         replace: false,
         rescaled_on: None,
     }
@@ -463,4 +467,163 @@ fn reading_a_filing_again_keeps_the_prices_unless_the_company_changes() {
     store.save_filing(&again, true).unwrap();
     assert_eq!(store.price_history(&isin(COMPANY)).unwrap(), None);
     assert!(closes(&store).is_empty());
+}
+
+const LISTED: &str = "2026-12-22T10:00:00Z";
+
+fn listing(isin_text: &str, symbol: &str, name: &str) -> Listing {
+    Listing {
+        isin: isin(isin_text),
+        symbol: symbol.into(),
+        name: name.into(),
+        small: false,
+        on_bse: true,
+    }
+}
+
+#[test]
+fn the_closest_matches_come_first() {
+    let mut store = Store::open_in_memory().unwrap();
+    assert_eq!(store.listings_date().unwrap(), None);
+    let shares = [
+        listing(COMPANY, "TATASTEEL", "TATA STEEL LTD"),
+        listing(OTHER, "TATA", "SOME OTHER COMPANY LTD"),
+        listing("INE002A01018", "STEELCITY", "STEEL CITY OF TATA LTD"),
+    ];
+    store
+        .save_listings(&shares, LISTED.parse().unwrap())
+        .unwrap();
+    let search = |text: &str| -> Vec<String> {
+        let found = store.search_listings(text, 10).unwrap();
+        found.into_iter().map(|share| share.symbol).collect()
+    };
+    assert_eq!(search(" tata "), ["TATA", "TATASTEEL", "STEELCITY"]);
+    assert_eq!(search("steel tata"), ["STEELCITY", "TATASTEEL"]);
+    assert_eq!(search("100%"), Vec::<String>::new());
+    assert_eq!(store.listing("tatasteel").unwrap(), Some(shares[0].clone()));
+    assert_eq!(store.listings_date().unwrap(), LISTED.parse().ok());
+}
+
+#[test]
+fn a_share_can_have_prices_and_no_results() {
+    let mut store = Store::open_in_memory().unwrap();
+    let share = listing(COMPANY, "EXAMPLEIND", "EXAMPLE INDUSTRIES LTD");
+    store
+        .save_listings(std::slice::from_ref(&share), LISTED.parse().unwrap())
+        .unwrap();
+    store.add_companies(&[share]).unwrap();
+    store
+        .save_prices(
+            &isin(COMPANY),
+            &prices("2025-04-01", "2025-04-02", &[("2025-04-01", "10")]),
+        )
+        .unwrap();
+    let company = store.find_companies("exampleind").unwrap().remove(0);
+    assert_eq!((company.entity_kind, company.filings), (None, 0));
+
+    // A filing gives it a kind and a proper name. Reading that file again for
+    // another company leaves the prices alone.
+    let mut file = filing("a.xml", Q4, "2025-04-25", &[(Metric::Revenue, Q4, "100")]);
+    file.isin_origin = IsinOrigin::User;
+    store.save_filing(&file, false).unwrap();
+    let company = store.find_companies(COMPANY).unwrap().remove(0);
+    assert_eq!(company.entity_kind, Some(EntityKind::General));
+    assert_eq!(company.name, "Example Industries Limited");
+    file.isin = isin(OTHER);
+    store.save_filing(&file, true).unwrap();
+    let company = store.find_companies(COMPANY).unwrap().remove(0);
+    assert_eq!((company.entity_kind, company.filings), (None, 0));
+    assert_eq!(company.name, "EXAMPLE INDUSTRIES LTD");
+    assert_eq!(store.price_history(&company.isin).unwrap().unwrap().days, 1);
+}
+
+/// The same company before and after a split: only the last characters differ.
+#[test]
+fn filings_follow_a_share_to_its_new_isin() {
+    let (old, new) = ("INE002A01018", "INE002A01026");
+    let mut store = Store::open_in_memory().unwrap();
+    let mut first = filing("a.xml", Q4, "2025-04-25", &[(Metric::Revenue, Q4, "100")]);
+    first.isin = isin(old);
+    store.save_filing(&first, false).unwrap();
+    store
+        .save_prices(
+            &first.isin,
+            &prices("2025-04-01", "2025-04-02", &[("2025-04-01", "10")]),
+        )
+        .unwrap();
+
+    let share = listing(new, "NEWNAME", "EXAMPLE INDUSTRIES LTD");
+    store
+        .save_listings(&[share], LISTED.parse().unwrap())
+        .unwrap();
+    let companies = store.companies().unwrap();
+    assert_eq!(companies.len(), 1);
+    assert_eq!(companies[0].isin.as_str(), new);
+    assert_eq!(companies[0].symbol.as_deref(), Some("NEWNAME"));
+    assert_eq!(store.price_history(&isin(old)).unwrap(), None);
+    assert_eq!(store.price_history(&isin(new)).unwrap(), None);
+
+    // An old filing that comes later goes to the new ISIN as well.
+    let mut second = filing("b.xml", Q1, "2025-07-25", &[(Metric::Revenue, Q1, "30")]);
+    second.isin = isin(old);
+    store.save_filing(&second, false).unwrap();
+    let mut third = filing("c.xml", Q4, "2025-05-25", &[(Metric::Revenue, Q4, "101")]);
+    third.isin = isin(new);
+    assert_eq!(
+        store.save_filing(&third, false).unwrap(),
+        Saved::Stored { version: 2 }
+    );
+    let filings = store.filings(&isin(new)).unwrap();
+    let origins: Vec<_> = filings
+        .iter()
+        .map(|f| (f.file_name.as_str(), f.isin_origin))
+        .collect();
+    assert_eq!(origins.len(), 3);
+    assert!(origins.contains(&("a.xml", IsinOrigin::Former)));
+    assert!(origins.contains(&("b.xml", IsinOrigin::Former)));
+    assert!(origins.contains(&("c.xml", IsinOrigin::Filing)));
+}
+
+#[test]
+fn days_are_judged_again_with_every_fetch() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .save_filing(&filing("a.xml", Q4, "2025-04-25", &[]), false)
+        .unwrap();
+    let days = ["2025-04-01", "2025-04-02", "2025-04-03", "2025-04-04"];
+    store.save_market_days(&days.map(date)).unwrap();
+    let bars = [(days[0], "10"), (days[1], "20"), (days[3], "10")];
+    let mut update = prices(days[0], days[3], &bars);
+    update.compared.extend([date(days[0])]);
+    store.save_prices(&isin(COMPANY), &update).unwrap();
+    let history = store.price_history(&isin(COMPANY)).unwrap().unwrap();
+    assert_eq!(
+        (history.days, history.compared_days, history.missing_days),
+        (3, 1, 1)
+    );
+
+    // Now the second day turns out to be wrong, and BSE has the last day too.
+    let mut update = prices(days[0], days[3], &[(days[0], "10"), (days[3], "10")]);
+    update.fetches[0].held.push(HeldBar {
+        day: date(days[1]),
+        reason: "wrong".into(),
+    });
+    update.compared.extend([date(days[3])]);
+    store.save_prices(&isin(COMPANY), &update).unwrap();
+    let history = store.price_history(&isin(COMPANY)).unwrap().unwrap();
+    assert_eq!(
+        (history.days, history.compared_days, history.missing_days),
+        (2, 2, 1)
+    );
+    assert_eq!(history.held.len(), 1);
+
+    // And then it is corrected.
+    store
+        .save_prices(
+            &isin(COMPANY),
+            &prices(days[1], days[1], &[(days[1], "10")]),
+        )
+        .unwrap();
+    let history = store.price_history(&isin(COMPANY)).unwrap().unwrap();
+    assert_eq!((history.days, history.held.len()), (3, 0));
 }

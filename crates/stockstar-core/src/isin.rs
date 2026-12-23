@@ -24,6 +24,13 @@ impl Isin {
         &self.0
     }
 
+    /// Whether this can be the same share before or after a split. In India
+    /// the ISIN then changes, but its first nine characters, which stand for
+    /// the company and the kind of security, do not.
+    pub fn is_same_line(&self, other: &Self) -> bool {
+        self.0[..9] == other.0[..9]
+    }
+
     /// The two-letter prefix, for example `IN` or `US`.
     pub fn country(&self) -> &str {
         &self.0[..2]

@@ -2,7 +2,7 @@ use std::io::Write;
 
 use anyhow::{Result, bail};
 use jiff::civil::Date;
-use stockstar_core::{Basis, StoredFigure};
+use stockstar_core::{Basis, EntityKind, StoredFigure};
 use stockstar_store::{CompanySummary, Store};
 
 use crate::{Outcome, format::amount};
@@ -10,7 +10,10 @@ use crate::{Outcome, format::amount};
 pub fn companies(store: &Store, out: &mut impl Write) -> Result<Outcome> {
     let companies = store.companies()?;
     if companies.is_empty() {
-        writeln!(out, "No companies yet. Add one with: stockstar import FILE")?;
+        writeln!(
+            out,
+            "No companies yet. Add one with: stockstar fetch SYMBOL"
+        )?;
         return Ok(Outcome::Good);
     }
     writeln!(
@@ -20,14 +23,14 @@ pub fn companies(store: &Store, out: &mut impl Write) -> Result<Outcome> {
     )?;
     for c in companies {
         let symbol = c.symbol.as_deref().unwrap_or("-");
+        let kind = c.entity_kind.map_or("-", EntityKind::label);
+        let last = c
+            .last_period_end
+            .map_or("-".to_owned(), |day| day.to_string());
         writeln!(
             out,
-            "{:<14}{symbol:<14}{:<9}{:>8}  {:<12}{}",
-            c.isin,
-            c.entity_kind,
-            c.filings,
-            c.last_period_end.to_string(),
-            c.name
+            "{:<14}{symbol:<14}{kind:<9}{:>8}  {last:<12}{}",
+            c.isin, c.filings, c.name
         )?;
     }
     Ok(Outcome::Good)
@@ -37,7 +40,14 @@ pub(super) fn find(store: &Store, company: &str) -> Result<CompanySummary> {
     let mut found = store.find_companies(company)?;
     match (found.pop(), found.is_empty()) {
         (Some(one), true) => Ok(one),
-        (None, _) => bail!("{company} is not stored; see `stockstar companies`"),
+        (None, _) => match store.listing(company)? {
+            Some(share) => bail!(
+                "nothing is stored for {}; get its prices with `stockstar fetch {}`",
+                share.name,
+                share.symbol
+            ),
+            None => bail!("{company} is not stored; look for it with `stockstar search`"),
+        },
         (Some(last), false) => {
             let isins = found.iter().chain([&last]).map(|c| c.isin.as_str());
             let isins = isins.collect::<Vec<_>>().join(", ");

@@ -26,6 +26,9 @@ fn rate(
     basis: Option<Basis>,
     now: Timestamp,
 ) -> Result<Option<(Basis, Assessment)>> {
+    let Some(kind) = company.entity_kind else {
+        return Ok(None);
+    };
     let Some((basis, figures)) = figures_in_force(store, company, basis, None)? else {
         return Ok(None);
     };
@@ -33,7 +36,7 @@ fn rate(
     let first = today.saturating_sub((YEARS as i64).years());
     let history = store.price_history(&company.isin)?;
     let assessment = assess(&Evidence {
-        kind: company.entity_kind,
+        kind,
         basis,
         figures: &figures,
         prices: &store.prices_since(&company.isin, first)?,
@@ -51,9 +54,15 @@ pub fn all(
     now: Timestamp,
     out: &mut impl Write,
 ) -> Result<Outcome> {
-    let companies = store.companies()?;
+    let (companies, without): (Vec<_>, Vec<_>) = store
+        .companies()?
+        .into_iter()
+        .partition(|company| company.filings > 0);
     if companies.is_empty() {
-        writeln!(out, "No companies yet. Add one with: stockstar import FILE")?;
+        writeln!(
+            out,
+            "No results are stored yet, so there is nothing to rate. See: stockstar results SYMBOL"
+        )?;
         return Ok(Outcome::Good);
     }
     writeln!(
@@ -105,6 +114,13 @@ pub fn all(
             day(assessment.price_day),
         )?;
     }
+    if !without.is_empty() {
+        writeln!(
+            out,
+            "\n{} more companies have prices but no results, so they cannot be rated",
+            without.len()
+        )?;
+    }
     writeln!(out, "\n{NOT_ADVICE}")?;
     Ok(Outcome::Good)
 }
@@ -121,6 +137,13 @@ pub fn one(
 ) -> Result<Outcome> {
     let company = find(store, company)?;
     let Some((used, assessment)) = rate(store, &company, basis, now)? else {
+        if company.filings == 0 {
+            let symbol = company.symbol.as_deref().unwrap_or(company.isin.as_str());
+            bail!(
+                "no results are stored for {}; see which ones are needed with `stockstar results {symbol}`",
+                company.name
+            );
+        }
         bail!("no figures are stored for {} on this basis", company.name);
     };
     write_heading(&company, out)?;

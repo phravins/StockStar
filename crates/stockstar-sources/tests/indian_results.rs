@@ -97,7 +97,7 @@ fn reads_a_bank_filing_with_a_loss() {
     assert_eq!(results.figures.len(), 2);
 
     let file = file("bank.xml", BANK);
-    let isin = "INE0TESTB012".parse().ok();
+    let isin = Some(("INE0TESTB012".parse().unwrap(), IsinOrigin::User));
     let record = results
         .into_record(&file, isin, Some(date("2024-07-20")), now())
         .unwrap();
@@ -254,7 +254,7 @@ fn identity_and_dates_are_checked() {
     let source = file(COMPANY_FILE, COMPANY);
     let results = parse(COMPANY).unwrap();
     let record = |isin: Option<&str>, filed: Option<&str>| {
-        let isin = isin.map(|i| i.parse().unwrap());
+        let isin = isin.map(|i| (i.parse().unwrap(), IsinOrigin::User));
         results
             .clone()
             .into_record(&source, isin, filed.map(date), now())
@@ -285,7 +285,8 @@ fn identity_and_dates_are_checked() {
     let results = ResultsFile::parse(&source, None).unwrap();
     let no_isin = results.clone().into_record(&source, None, None, now());
     assert_eq!(no_isin.unwrap_err(), ImportError::IsinMissing);
-    let no_date = results.into_record(&source, "INE0SYNTH010".parse().ok(), None, now());
+    let given = Some(("INE0SYNTH010".parse().unwrap(), IsinOrigin::User));
+    let no_date = results.into_record(&source, given, None, now());
     assert_eq!(no_date.unwrap_err(), ImportError::FilingDateMissing);
 }
 

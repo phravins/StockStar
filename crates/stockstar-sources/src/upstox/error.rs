@@ -3,8 +3,8 @@ use thiserror::Error;
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum UpstoxError {
     #[error(
-        "Upstox knows no NSE share with this ISIN; a share gets a new ISIN after a split, \
-         and one that trades only on BSE is not covered"
+        "Upstox knows no share with this ISIN; a share gets a new ISIN after a split, and one \
+         that trades only on BSE is not covered"
     )]
     UnknownShare,
     #[error("Upstox refused the request: {message} ({code})")]

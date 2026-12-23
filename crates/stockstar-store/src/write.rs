@@ -2,7 +2,7 @@ use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use stockstar_core::{FilingRecord, Isin, IsinOrigin};
 
-use crate::{Store, StoreError, read::parsed};
+use crate::{Store, StoreError, listings::KIND_UNKNOWN, read::parsed};
 
 /// What happened to a filing that was given to the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +55,18 @@ impl Store {
                 [found.source_file_id],
             )?;
         }
+        let current;
+        let filing = match current_isin(&tx, &filing.isin)? {
+            None => filing,
+            Some(isin) => {
+                current = FilingRecord {
+                    isin,
+                    isin_origin: IsinOrigin::Former,
+                    ..filing.clone()
+                };
+                &current
+            }
+        };
         refuse_symbol_clash(&tx, filing)?;
 
         let period_end = filing.period.end().to_string();
@@ -96,14 +108,73 @@ fn find_by_hash(tx: &Transaction, sha256: &str) -> Result<Option<Existing>, Stor
     Ok(found.optional()?)
 }
 
-/// Removes a company that no filing refers to any more, with its prices. This
-/// runs after the new filing is stored, so that reading a company's only file
-/// again does not cost it its price history.
+/// The ISIN that a share has now, if the list of shares shows that it is not
+/// this one any more.
+fn current_isin(tx: &Transaction, isin: &Isin) -> Result<Option<Isin>, StoreError> {
+    let sql = "SELECT isin FROM listing WHERE substr(isin, 1, 9) = ?1";
+    let line = &isin.as_str()[..9];
+    let listed: Vec<Isin> = tx
+        .prepare_cached(sql)?
+        .query_map([line], |row| parsed(row, 0))?
+        .collect::<Result<_, _>>()?;
+    Ok(match <[Isin; 1]>::try_from(listed) {
+        Ok([listed]) if listed != *isin => Some(listed),
+        _ => None,
+    })
+}
+
+/// Moves the filings of shares that have a new ISIN, as after a split, to that
+/// ISIN. Their prices go, because they are on the old scale.
+pub(crate) fn follow_new_isins(tx: &Transaction) -> Result<(), StoreError> {
+    let gone: Vec<Isin> = tx
+        .prepare_cached("SELECT isin FROM company WHERE isin NOT IN (SELECT isin FROM listing)")?
+        .query_map([], |row| parsed(row, 0))?
+        .collect::<Result<_, _>>()?;
+    for old in gone {
+        let Some(new) = current_isin(tx, &old)? else {
+            continue;
+        };
+        let both = [old.as_str(), new.as_str()];
+        tx.execute(
+            "INSERT INTO company (isin, name, symbol, entity_kind)
+             SELECT ?2, name, symbol, entity_kind FROM company WHERE isin = ?1
+             ON CONFLICT (isin) DO UPDATE SET entity_kind = excluded.entity_kind
+             WHERE company.entity_kind = 'unknown'",
+            both,
+        )?;
+        // A period that is stored under both ISINs keeps both filings, as two
+        // versions.
+        tx.execute(
+            "UPDATE filing SET isin = ?2, isin_origin = 'former',
+                 version = version + COALESCE((
+                     SELECT MAX(n.version) FROM filing n
+                     WHERE n.isin = ?2 AND n.basis = filing.basis
+                         AND n.period_end = filing.period_end), 0)
+             WHERE isin = ?1",
+            both,
+        )?;
+        tx.execute("DELETE FROM company WHERE isin = ?1", [old.as_str()])?;
+    }
+    Ok(())
+}
+
+/// Removes a company that no filing refers to any more, with its prices. A
+/// share that is on the list of NSE stays, with the name it has there. This runs
+/// after the new filing is stored, so that reading a company's only file again
+/// does not cost it its price history.
 fn remove_if_unused(tx: &Transaction, isin: &Isin) -> Result<(), StoreError> {
+    let unused = "company.isin = ?1
+         AND NOT EXISTS (SELECT 1 FROM filing WHERE filing.isin = company.isin)";
     tx.execute(
-        "DELETE FROM company WHERE isin = ?1
-         AND NOT EXISTS (SELECT 1 FROM filing WHERE filing.isin = company.isin)",
-        [isin.as_str()],
+        &format!(
+            "UPDATE company SET name = l.name, symbol = l.symbol, entity_kind = ?2
+             FROM listing l WHERE l.isin = company.isin AND {unused}"
+        ),
+        [isin.as_str(), KIND_UNKNOWN],
+    )?;
+    tx.execute(
+        &format!("DELETE FROM company WHERE {unused} AND entity_kind <> ?2"),
+        [isin.as_str(), KIND_UNKNOWN],
     )?;
     Ok(())
 }
@@ -248,6 +319,12 @@ fn refresh_company(
                 filing.symbol,
                 filing.entity_kind.code(),
             ],
+        )?;
+        // The filing may be older than a change of the symbol.
+        tx.execute(
+            "UPDATE company SET symbol = l.symbol FROM listing l
+             WHERE l.isin = company.isin AND company.isin = ?1",
+            [filing.isin.as_str()],
         )?;
     }
     Ok(())

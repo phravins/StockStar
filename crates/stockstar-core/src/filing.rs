@@ -128,9 +128,12 @@ coded_enum! {
 
 coded_enum! {
     /// How the ISIN became known. Only `Filing` proves that the file itself
-    /// names the company.
+    /// names the share.
     IsinOrigin, "ISIN origin" {
         Filing = "filing", "stated in the filing";
+        /// The share has had a new ISIN since, as after a split.
+        Former = "former", "new since the filing, which states the former one";
+        Listing = "listing", "looked up by the symbol in the filing";
         User = "user", "entered by you";
     }
 }

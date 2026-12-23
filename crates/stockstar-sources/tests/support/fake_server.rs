@@ -8,7 +8,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-type Answer = dyn Fn(&str) -> (u16, String) + Send + Sync;
+type Answer = dyn Fn(&str) -> (u16, Vec<u8>) + Send + Sync;
 
 pub struct FakeServer {
     pub address: String,
@@ -16,7 +16,7 @@ pub struct FakeServer {
 }
 
 impl FakeServer {
-    pub async fn start(answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> Self {
+    pub async fn start(answer: impl Fn(&str) -> (u16, Vec<u8>) + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -56,7 +56,7 @@ async fn serve(stream: TcpStream, answer: Arc<Answer>, log: Arc<Mutex<Vec<String
         body.len()
     );
     stream
-        .write_all(&[head.as_bytes(), body.as_bytes()].concat())
+        .write_all(&[head.as_bytes(), &body].concat())
         .await
         .unwrap();
 }
