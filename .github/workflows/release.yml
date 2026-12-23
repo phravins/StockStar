@@ -1,5 +1,9 @@
 # Publishes a release when the version on main has none yet. To make a new one,
 # raise `version` in Cargo.toml.
+#
+# The release comes out with the programs for Linux and Windows. Those for macOS
+# follow when GitHub has a free Mac. If it had none, "Re-run failed jobs" adds
+# them later.
 name: Release
 
 on:
@@ -9,9 +13,6 @@ on:
 
 permissions:
   contents: read
-
-concurrency:
-  group: release
 
 jobs:
   version:
@@ -41,13 +42,27 @@ jobs:
     needs: version
     if: needs.version.outputs.new == 'true' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/build.yml
+    with:
+      mac: false
+
+  build-mac:
+    needs: version
+    if: needs.version.outputs.new == 'true' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build.yml
+    with:
+      mac: true
 
   publish:
     needs: [version, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Only this step takes turns, so that a run that waits for a Mac does not
+    # hold up the next version.
+    concurrency: publish
     permissions:
       contents: write
+    outputs:
+      done: ${{ steps.publish.outputs.done }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,10 +87,41 @@ jobs:
           printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
           packaging/apt.sh dist "https://github.com/$GITHUB_REPOSITORY/releases/latest/download"
           rm -rf "$GNUPGHOME"
-      - env:
+      - name: Publish
+        id: publish
+        env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
         run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::notice::Another run has published $TAG in the meantime."
+            exit 0
+          fi
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "StockStar $TAG" \
             --notes "Ready-made programs for Windows, Linux and macOS. docs/install.md says how to install them."
+          echo "done=true" >> "$GITHUB_OUTPUT"
+
+  publish-mac:
+    needs: [version, publish, build-mac]
+    if: needs.publish.outputs.done == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: dist
+      - name: Add the programs and their checksums to the release
+        run: |
+          gh release download "$TAG" --pattern SHA256SUMS --dir published
+          { grep -v macos published/SHA256SUMS; cat dist/SHA256SUMS; } > all
+          mv all dist/SHA256SUMS
+          cat dist/SHA256SUMS
+          gh release upload "$TAG" dist/* --clobber

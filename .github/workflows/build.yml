@@ -1,8 +1,15 @@
-# Builds the program for every system and tries the installers with it.
+# Builds the program for Linux and Windows, or for macOS, and tries the
+# installers with it. macOS is on its own because GitHub often has no free Mac,
+# and nothing else should wait for one.
 name: Build
 
 on:
   workflow_call:
+    inputs:
+      mac:
+        description: Build for macOS, and not for Linux and Windows
+        type: boolean
+        required: true
 
 permissions:
   contents: read
@@ -15,12 +22,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: linux-x86_64, os: ubuntu-latest, targets: x86_64-unknown-linux-musl, deb: amd64 }
-          - { name: linux-aarch64, os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-musl, deb: arm64 }
-          # One job for both, as GitHub has few Macs.
-          - { name: macos, os: macos-latest, targets: aarch64-apple-darwin x86_64-apple-darwin }
-          - { name: windows-x86_64, os: windows-latest, targets: x86_64-pc-windows-msvc }
+        # One Mac builds for both kinds of Macs.
+        include: >-
+          ${{ fromJSON(inputs.mac && '[
+            { "name": "macos", "os": "macos-latest", "targets": "aarch64-apple-darwin x86_64-apple-darwin" }
+          ]' || '[
+            { "name": "linux-x86_64", "os": "ubuntu-latest", "targets": "x86_64-unknown-linux-musl", "deb": "amd64" },
+            { "name": "linux-aarch64", "os": "ubuntu-24.04-arm", "targets": "aarch64-unknown-linux-musl", "deb": "arm64" },
+            { "name": "windows-x86_64", "os": "windows-latest", "targets": "x86_64-pc-windows-msvc" }
+          ]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -82,15 +92,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: ${{ inputs.mac && 'stockstar-macos' || 'stockstar-[lw]*' }}
           path: dist
           merge-multiple: true
-      - run: cd dist && sha256sum stockstar-* stockstar_* | tee SHA256SUMS
+      - run: cd dist && sha256sum stockstar* | tee SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: release
+          name: ${{ inputs.mac && 'release-macos' || 'release' }}
           path: dist/*
 
   apt:
+    if: ${{ !inputs.mac }}
     needs: checksums
     strategy:
       fail-fast: false
@@ -119,7 +131,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: ${{ fromJSON(inputs.mac && '["macos-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     env:
@@ -130,7 +142,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: release
+          name: ${{ inputs.mac && 'release-macos' || 'release' }}
           path: dist
       - name: Install on Linux or macOS
         if: runner.os != 'Windows'

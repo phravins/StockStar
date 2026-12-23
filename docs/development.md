@@ -92,8 +92,10 @@ Raise `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock` follows,
 `main`. GitHub then builds the programs for all systems, tries the installers and publishes
 the release.
 
-GitHub sometimes has no free Mac and cancels the job after 15 minutes. Then open the run under
-**Actions** and press **Re-run failed jobs**.
+The release comes out as soon as the programs for Linux and Windows are tested. Those for macOS
+are added to it when GitHub has a free Mac. GitHub sometimes has none and cancels the job after 15
+minutes. Then open the run under **Actions** and press **Re-run failed jobs**, and they are added
+later.
 
 ### Turning on `sudo apt install stockstar`
 
