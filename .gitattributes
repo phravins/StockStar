@@ -1,0 +1,4 @@
+# The same bytes on every system: the tests read these files.
+* text=auto eol=lf
+*.ttf binary
+*.png binary

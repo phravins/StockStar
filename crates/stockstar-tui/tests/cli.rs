@@ -180,3 +180,39 @@ fn rate_says_what_is_missing() {
     let (ok, text) = desk.run(&["rate"], None);
     assert!(ok && text.contains("no rating"), "{text}");
 }
+
+#[test]
+fn export_writes_the_files_that_were_asked_for() {
+    let desk = Desk::new();
+    let filing = desk.file("INDAS_1_25042025183000_WEB.xml", COMPANY);
+    desk.run(&["import"], Some(&filing));
+    let folder = desk.dir.path().join("files/of today");
+    let names = || {
+        let mut names: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        // The day is that of the test.
+        let cut = |name: &String| name.replace(char::is_numeric, "").replace("---", "-");
+        names.iter().map(cut).collect::<Vec<_>>()
+    };
+    let export = ["export", "exampleind", "--offline", "--to"];
+    let to = folder.to_str().unwrap();
+    let (ok, text) = desk.run(&[&export[..], &[to, "--format", "pdf"]].concat(), None);
+    assert!(ok, "{text}");
+    assert_eq!(names(), ["EXAMPLEIND-.pdf"]);
+    let (ok, text) = desk.run(&[&export[..], &[to]].concat(), None);
+    assert!(ok && text.contains("Example Industries"), "{text}");
+    assert_eq!(
+        names(),
+        [
+            "EXAMPLEIND--rating.csv",
+            "EXAMPLEIND--results.csv",
+            "EXAMPLEIND-.pdf",
+            "EXAMPLEIND-.xlsx"
+        ]
+    );
+    let (ok, text) = desk.run(&["export", "UNKNOWN", "--offline", "--to", to], None);
+    assert!(!ok && text.contains("is not stored"), "{text}");
+}

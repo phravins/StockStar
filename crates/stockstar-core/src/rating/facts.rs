@@ -84,6 +84,23 @@ pub(super) fn fits(value: Option<Decimal>) -> Found<Decimal> {
     value.ok_or_else(|| "A figure is zero or too large to calculate with".to_owned())
 }
 
+/// The prices after the last jump, which are all on one scale, and the day of
+/// that jump.
+pub fn since_last_jump(prices: &[DailyBar]) -> (&[DailyBar], Option<Date>) {
+    let (bars, jump) = split_at_jump(prices);
+    (bars, jump.map(|jump| jump.day))
+}
+
+fn split_at_jump(prices: &[DailyBar]) -> (&[DailyBar], Option<Jump>) {
+    let pairs = prices.windows(2).enumerate().rev();
+    let mut jumps =
+        pairs.filter_map(|(index, pair)| Some((index, Jump::between(&pair[0], &pair[1])?)));
+    match jumps.next() {
+        Some((index, jump)) => (&prices[index + 1..], Some(jump)),
+        None => (prices, None),
+    }
+}
+
 impl<'a> Facts<'a> {
     pub fn gather(evidence: &'a Evidence<'a>) -> Self {
         let mut facts = Self {
@@ -93,12 +110,7 @@ impl<'a> Facts<'a> {
             jump: None,
         };
         facts.years = facts.years_in_a_row();
-        for (index, pair) in evidence.prices.windows(2).enumerate() {
-            if let Some(jump) = Jump::between(&pair[0], &pair[1]) {
-                facts.jump = Some(jump);
-                facts.bars = &evidence.prices[index + 1..];
-            }
-        }
+        (facts.bars, facts.jump) = split_at_jump(evidence.prices);
         facts
     }
 

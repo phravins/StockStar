@@ -74,11 +74,14 @@ pub fn run(store: &mut Store, args: ImportArgs, out: &mut impl Write) -> Result<
     Ok(Outcome::Problems)
 }
 
-fn downloads() -> Result<PathBuf> {
-    let dirs = directories::UserDirs::new();
-    let folder = dirs.as_ref().and_then(|dirs| dirs.download_dir());
-    let folder = folder.context("cannot find your Downloads folder; name the files or a folder")?;
-    Ok(folder.to_owned())
+pub(super) fn downloads() -> Result<PathBuf> {
+    let dirs = directories::UserDirs::new().context("cannot find your home folder")?;
+    // Linux without a desktop does not say which folder it is.
+    let folder = match dirs.download_dir() {
+        Some(folder) => folder.to_owned(),
+        None => dirs.home_dir().join("Downloads"),
+    };
+    Ok(folder)
 }
 
 fn xml_files(folder: &Path) -> Result<Vec<PathBuf>> {

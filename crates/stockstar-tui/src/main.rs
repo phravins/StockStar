@@ -18,6 +18,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use commands::export::FileKind;
 use jiff::{Timestamp, civil::Date};
 use stockstar_core::{Basis, Isin, parse_date};
 use stockstar_sources::{india::ResultsForm, upstox::Upstox};
@@ -108,6 +109,8 @@ enum Command {
         #[arg(long)]
         basis: Option<Basis>,
     },
+    /// Write a company's data as PDF, Excel and CSV files
+    Export(ExportArgs),
     /// Compare stored figures with published ones that you typed into TOML files
     Verify {
         #[arg(required = true)]
@@ -131,6 +134,24 @@ struct ImportArgs {
     /// Read a file again that is already stored, to correct its ISIN or layout
     #[arg(long)]
     replace: bool,
+}
+
+#[derive(clap::Args)]
+struct ExportArgs {
+    /// Symbol or ISIN
+    company: String,
+    /// One kind of file, or several with commas [default: all three]
+    #[arg(long, value_delimiter = ',')]
+    format: Vec<FileKind>,
+    /// The folder for the files [default: your Downloads folder]
+    #[arg(long, value_name = "FOLDER")]
+    to: Option<PathBuf>,
+    /// standalone or consolidated [default: consolidated, if stored]
+    #[arg(long)]
+    basis: Option<Basis>,
+    /// Use the stored prices, without fetching the latest days first
+    #[arg(long)]
+    offline: bool,
 }
 
 fn date(raw: &str) -> Result<Date, &'static str> {
@@ -220,6 +241,11 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<Outcome> {
                 Some(company) => commands::rate::one(&store, &company, basis, now, out),
                 None => commands::rate::all(&store, basis, now, out),
             }
+        }
+        Command::Export(args) => {
+            let (mut store, now) = (open_store(db)?, Timestamp::now());
+            let upstox = (!args.offline).then(Upstox::new).transpose()?;
+            wait(commands::export::run(&mut store, upstox, args, now, out))
         }
         Command::Verify { files } => commands::verify::run(&open_store(db)?, &files, out),
     }

@@ -20,7 +20,7 @@ use crate::{
 
 /// Rates a company from what is stored. Gives `None` when it has no figures on
 /// the basis.
-fn rate(
+pub(super) fn rate(
     store: &Store,
     company: &CompanySummary,
     basis: Option<Basis>,
@@ -115,10 +115,13 @@ pub fn all(
         )?;
     }
     if !without.is_empty() {
+        let count = match without.len() {
+            1 => "1 more company has".to_owned(),
+            count => format!("{count} more companies have"),
+        };
         writeln!(
             out,
-            "\n{} more companies have prices but no results, so they cannot be rated",
-            without.len()
+            "\n{count} prices but no results and cannot be rated yet"
         )?;
     }
     writeln!(out, "\n{NOT_ADVICE}")?;

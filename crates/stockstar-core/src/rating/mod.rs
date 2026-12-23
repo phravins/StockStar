@@ -16,7 +16,7 @@ mod tests;
 
 pub use checks::{Check, CheckKind, CheckState};
 use facts::Facts;
-pub use facts::{Evidence, YEARS};
+pub use facts::{Evidence, YEARS, since_last_jump};
 use jiff::civil::Date;
 pub use measure::{Measure, Reading, Unit};
 pub use rules::Factor;

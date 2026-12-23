@@ -9,6 +9,7 @@ yanked = "deny"
 [licenses]
 allow = [
     "Apache-2.0",
+    "BSD-2-Clause",
     "BSD-3-Clause",
     # The list of root certificates, which is data and not code.
     "CDLA-Permissive-2.0",

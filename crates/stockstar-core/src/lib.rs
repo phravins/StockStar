@@ -9,6 +9,7 @@ mod filing;
 mod isin;
 mod listing;
 mod metric;
+mod number;
 mod period;
 mod price;
 pub mod rating;
@@ -23,6 +24,7 @@ pub use filing::{
 pub use isin::{Isin, IsinError};
 pub use listing::Listing;
 pub use metric::{Metric, MetricKind};
+pub use number::group_indian;
 pub use period::{Period, PeriodError, PeriodLength};
 pub use price::{DailyBar, HeldBar, PriceFetch};
 pub use text::clean_text;
