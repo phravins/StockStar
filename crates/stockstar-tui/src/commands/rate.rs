@@ -20,13 +20,13 @@ use crate::{
 
 /// The rules are made for results in India, and the prices of shares in the
 /// United States come from a source that nobody vouches for.
-fn is_rated(company: &CompanySummary) -> bool {
+pub fn is_rated(company: &CompanySummary) -> bool {
     company.share.market() == Market::India
 }
 
 /// Rates a company from what is stored. Gives `None` when it has no figures on
 /// the basis.
-pub(super) fn rate(
+pub fn rate(
     store: &Store,
     company: &CompanySummary,
     basis: Option<Basis>,
@@ -296,15 +296,15 @@ fn reading(score: &Score) -> (String, String) {
     }
 }
 
-fn two_places(value: Decimal) -> String {
+pub fn two_places(value: Decimal) -> String {
     let rounded = value.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
     format!("{rounded:.2}")
 }
 
-fn stars(count: u8) -> String {
+pub fn stars(count: u8) -> String {
     let filled = usize::from(count.min(5));
     "★".repeat(filled) + &"☆".repeat(5 - filled)
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

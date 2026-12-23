@@ -1,7 +1,8 @@
-//! The `stockstar` program. For now it is a set of commands; the full-screen
-//! interface will be added to the same program.
+//! The `stockstar` program: a dashboard that fills the terminal, and a command
+//! for each thing that it does.
 
 mod commands;
+mod dashboard;
 mod format;
 mod logo;
 mod sync;
@@ -12,12 +13,12 @@ mod fake_server;
 
 use std::{
     future::Future,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
 use commands::{export::FileKind, prices::Sources};
 use jiff::{Timestamp, civil::Date};
@@ -40,13 +41,19 @@ struct Cli {
     #[arg(long, global = true, env = "STOCKSTAR_DB", value_name = "FILE")]
     db: Option<PathBuf>,
 
-    /// Without one there is the help.
+    /// Without one the dashboard opens.
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the dashboard, as `stockstar` alone does
+    Dashboard {
+        /// Show what is stored, and fetch nothing until you press r
+        #[arg(long)]
+        offline: bool,
+    },
     /// Find a share on NSE, BSE or an exchange in the United States
     Search {
         /// One or more words, for example: tata steel
@@ -127,7 +134,7 @@ enum Command {
     },
 }
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Default)]
 struct ImportArgs {
     /// Files, or folders with files [default: your Downloads folder]
     files: Vec<PathBuf>,
@@ -176,10 +183,14 @@ enum Outcome {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let Some(command) = cli.command else {
-        // It cannot be shown when nobody reads it, which is no problem.
-        let _ = Cli::command().print_help();
-        return ExitCode::SUCCESS;
+    let command = match cli.command {
+        Some(command) => command,
+        None if can_draw() => Command::Dashboard { offline: false },
+        None => {
+            // It cannot be shown when nobody reads it, which is no problem.
+            let _ = Cli::command().print_help();
+            return ExitCode::SUCCESS;
+        }
     };
     let mut out = io::stdout().lock();
     let result = run(command, cli.db, &mut out).and_then(|outcome| {
@@ -198,6 +209,12 @@ fn main() -> ExitCode {
     }
 }
 
+/// Whether a person sits at a terminal that can show the dashboard.
+fn can_draw() -> bool {
+    let is_simple = std::env::var_os("TERM").is_some_and(|name| name == "dumb");
+    io::stdin().is_terminal() && io::stdout().is_terminal() && !is_simple
+}
+
 fn is_broken_pipe(error: &anyhow::Error) -> bool {
     let io_error = error.downcast_ref::<io::Error>();
     io_error.is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
@@ -205,6 +222,11 @@ fn is_broken_pipe(error: &anyhow::Error) -> bool {
 
 fn run(command: Command, db: Option<PathBuf>, out: &mut impl Write) -> Result<Outcome> {
     match command {
+        Command::Dashboard { offline } => {
+            ensure!(can_draw(), "the dashboard needs a terminal window");
+            dashboard::run(&database(db)?, offline)?;
+            Ok(Outcome::Good)
+        }
         Command::Import(args) => commands::import::run(&mut open_store(db)?, args, out),
         Command::Inspect {
             file, raw: true, ..
@@ -241,9 +263,11 @@ fn run(command: Command, db: Option<PathBuf>, out: &mut impl Write) -> Result<Ou
             from,
         } => {
             let (mut store, sources, now) = (open_store(db)?, Sources::new()?, Timestamp::now());
-            wait(commands::prices::fetch(
+            let fetched = wait(commands::prices::fetch(
                 &mut store, sources, &companies, all, from, now, out,
-            ))
+            ));
+            commands::shares::watch(&mut store, &companies)?;
+            fetched
         }
         Command::Prices { company, days } => {
             commands::prices::show(&open_store(db)?, &company, days, Timestamp::now(), out)
@@ -258,7 +282,10 @@ fn run(command: Command, db: Option<PathBuf>, out: &mut impl Write) -> Result<Ou
         Command::Export(args) => {
             let (mut store, now) = (open_store(db)?, Timestamp::now());
             let sources = (!args.offline).then(Sources::new).transpose()?;
-            wait(commands::export::run(&mut store, sources, args, now, out))
+            let company = args.company.clone();
+            let written = wait(commands::export::run(&mut store, sources, args, now, out));
+            commands::shares::watch(&mut store, &[company])?;
+            written
         }
         Command::Verify { files } => commands::verify::run(&open_store(db)?, &files, out),
     }
@@ -273,18 +300,20 @@ fn wait(work: impl Future<Output = Result<Outcome>>) -> Result<Outcome> {
     runtime.block_on(work)
 }
 
+fn database(path: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = path {
+        return Ok(path);
+    }
+    let dirs = directories::ProjectDirs::from("", "", "stockstar")
+        .context("cannot find your data folder; give the database with --db")?;
+    let folder = dirs.data_dir();
+    std::fs::create_dir_all(folder)
+        .with_context(|| format!("cannot create {}", folder.display()))?;
+    Ok(folder.join("stockstar.db"))
+}
+
 fn open_store(path: Option<PathBuf>) -> Result<Store> {
-    let path = match path {
-        Some(path) => path,
-        None => {
-            let dirs = directories::ProjectDirs::from("", "", "stockstar")
-                .context("cannot find your data folder; give the database with --db")?;
-            let folder = dirs.data_dir();
-            std::fs::create_dir_all(folder)
-                .with_context(|| format!("cannot create {}", folder.display()))?;
-            folder.join("stockstar.db")
-        }
-    };
+    let path = database(path)?;
     Store::open(&path).with_context(|| format!("cannot open {}", path.display()))
 }
 

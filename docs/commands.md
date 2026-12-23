@@ -12,7 +12,10 @@ stockstar [--db FILE] COMMAND [OPTIONS]
 | [`import`](#import) | Read results files | [`companies`](#companies) | What is stored | | |
 | | | [`export`](#export) | PDF, Excel, CSV | | |
 
-`stockstar` alone shows the start screen, and `stockstar help COMMAND` explains one command.
+`stockstar` alone opens the [dashboard](dashboard.md), where all of this works with a few keys.
+`stockstar --help` lists the commands, and `stockstar help COMMAND` explains one.
+
+![Searching for a share, fetching prices and rating four companies](images/fetch-and-rate.png)
 
 ## Naming a company
 
@@ -41,6 +44,21 @@ Dates are written as `YYYY-MM-DD`. Set the environment variable `NO_COLOR` to `1
 without colours.
 
 ---
+
+## dashboard
+
+Opens the [dashboard](dashboard.md), as `stockstar` alone does. It needs a terminal window of at
+least 64 x 18 characters.
+
+```sh
+stockstar dashboard --offline
+```
+
+| Option | What it does |
+| --- | --- |
+| `--offline` | Shows what is stored, and fetches nothing until you press `r` or add a company |
+
+Where there is no terminal, as in a script, `stockstar` alone prints the help.
 
 ## search
 

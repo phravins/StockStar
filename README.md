@@ -23,12 +23,14 @@
   <a href="docs/README.md">All guides</a>
 </p>
 
-![Searching for a share, fetching prices and rating four companies](docs/images/fetch-and-rate.png)
+![The dashboard with a watchlist of five companies, their stars and prices](docs/images/dashboard-watchlist.png)
 
 <p align="center"><sub>The companies in all pictures are made up, and so are their numbers.</sub></p>
 
 ## What it does
 
+- **A dashboard in the terminal** with your watchlist, ratings and price charts, worked with a
+  few keys. Everything is also a command, for scripts.
 - **All shares on NSE and BSE** and about 5,700 listed in the United States, with daily
   prices of many years. In India there are prices for 5,538 of 5,587 shares.
 - **Ratings from 1 to 5 stars** for companies in India, from fixed rules that you can
@@ -64,7 +66,20 @@ and building from source.
 ## First steps
 
 ```sh
-stockstar                      # the start screen with all commands
+stockstar
+```
+
+opens the [dashboard](docs/dashboard.md). Press `a`, type the name of a company and press
+Enter: its prices come by themselves. Enter opens it, `3` shows its charts, `e` writes a PDF,
+an Excel file and CSV files, and `q` leaves.
+
+| Rating | Charts |
+| --- | --- |
+| ![The rating of a company and what it is made of](docs/images/dashboard-overview.png) | ![Price, fall from the highest price, revenue and profit](docs/images/dashboard-charts.png) |
+
+The same with commands:
+
+```sh
 stockstar search tata steel    # find the symbol of a company
 stockstar fetch TATASTEEL      # get its prices
 stockstar export TATASTEEL     # write a PDF, an Excel file and CSV files
@@ -74,6 +89,8 @@ stockstar export US:AAPL       # the same for a company in the United States
 To see stars, a company in India also needs its results. The
 [tutorial](docs/tutorial.md) shows how to add them in a few minutes.
 
+The files that `e` and `stockstar export` write:
+
 ![Two pages of the PDF of a company in India, and the first one of a company in the United States](docs/images/pdf.png)
 
 ## Guides
@@ -82,6 +99,7 @@ To see stars, a company in India also needs its results. The
 | --- | --- |
 | [Installation](docs/install.md) | Every system, updating, removing, building from source |
 | [Terminal tutorial](docs/tutorial.md) | From the first start to a rated company, step by step |
+| [Dashboard](docs/dashboard.md) | The six screens and all keys |
 | [Commands](docs/commands.md) | Every command and option, with examples |
 | [Analysing a company](docs/analysis.md) | How to read prices, results and the rating, and how the stars are worked out |
 | [Data and accuracy](docs/data.md) | Where the data comes from, how it is checked, what is missing, and what you may do with it |
@@ -90,9 +108,9 @@ To see stars, a company in India also needs its results. The
 
 ## Status
 
-Prices, results, rating, export and installers work today. A full-screen interface with
-charts is next. Not done yet: ratings for companies in the United States, and shares that
-are listed only in the UK, the EU or Japan. The import of Indian results has been tested
+Prices, results, rating, export and the dashboard work today. Not done yet: ratings for
+companies in the United States, and shares that are listed only in the UK, the EU or Japan.
+The import of Indian results has been tested
 with made-up files, but not yet with real filings. More under
 [known gaps](docs/data.md#known-gaps).
 

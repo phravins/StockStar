@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.97"
 repository = "https://github.com/phravins/StockStar"
@@ -33,6 +33,7 @@ governor = { version = "0.10", default-features = false, features = ["std"] }
 krilla = { version = "0.8.2", default-features = false }
 proptest = "1"
 quick-xml = "0.43"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "std"] }
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "rustls"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rust_decimal = { version = "1.43", default-features = false, features = ["serde", "std"] }

@@ -31,3 +31,15 @@ pub fn price(value: Decimal, market: Market) -> String {
     };
     market.digits().group(value, places)
 }
+
+/// What stands in front of an amount: a sign for the usual currencies, and
+/// otherwise the code.
+pub fn sign(currency: Currency) -> String {
+    if currency == Currency::INR {
+        "₹".to_owned()
+    } else if currency == Currency::USD {
+        "$".to_owned()
+    } else {
+        format!("{currency} ")
+    }
+}
