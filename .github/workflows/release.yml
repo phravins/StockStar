@@ -58,7 +58,7 @@ jobs:
     timeout-minutes: 10
     # Only this step takes turns, so that a run that waits for a Mac does not
     # hold up the next version.
-    concurrency: release
+    concurrency: publish
     permissions:
       contents: write
     outputs:
