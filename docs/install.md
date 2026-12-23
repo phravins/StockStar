@@ -23,7 +23,8 @@ sudo apt install ./stockstar_$(dpkg --print-architecture).deb
 
 You can also download it in your browser from the
 [releases page](https://github.com/phravins/StockStar/releases/latest). Take
-`stockstar_amd64.deb` for Intel and AMD, or `stockstar_arm64.deb` for ARM. Then run:
+`stockstar_amd64.deb` for Intel and AMD, which most PCs and laptops have, or
+`stockstar_arm64.deb` for ARM. `dpkg --print-architecture` says which one yours is. Then run:
 
 ```sh
 sudo apt install ~/Downloads/stockstar_amd64.deb
@@ -33,6 +34,14 @@ The `./` or the folder in front of the name matters. Without it `apt` looks for 
 with that name in its own lists.
 
 To update, do the same again with the new file.
+
+If `apt` ends with `dpkg returned an error code (1)`, the reason is in the lines above it:
+
+| What you see | What to do |
+| --- | --- |
+| `package architecture (arm64) does not match system (amd64)` | This is the file for another processor. Take the one that `dpkg --print-architecture` names |
+| `Errors were encountered while processing:` and the name of another package | StockStar is installed. The other package had a problem before; `sudo dpkg --configure -a` tries to finish it |
+| `couldn't be accessed by user '_apt'` | Nothing. This is only a note |
 
 ### By name
 

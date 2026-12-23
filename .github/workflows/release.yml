@@ -99,7 +99,7 @@ jobs:
           fi
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "StockStar $TAG" \
-            --notes "Ready-made programs for Windows, Linux and macOS. docs/install.md says how to install them."
+            --notes-file packaging/release-notes.md
           echo "done=true" >> "$GITHUB_OUTPUT"
 
   publish-mac:
