@@ -1,4 +1,4 @@
-use jiff::civil::Date;
+use jiff::civil::{Date, Time};
 use rust_decimal::Decimal;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
@@ -27,7 +27,7 @@ struct Candle<'a>(
 
 impl Candles<'_> {
     /// Gives the days oldest first, after checking that they are the ones asked
-    /// for, without repeats. Days with impossible prices are set aside.
+    /// for. Days with impossible prices are set aside.
     pub(super) fn into_bars(
         self,
         first: Date,
@@ -37,8 +37,10 @@ impl Candles<'_> {
         let mut days = days.collect::<Result<Vec<_>, _>>()?;
         // Upstox sends the newest day first.
         days.sort_by_key(|bar| bar.day);
+        // Most shares have 31 December 2015 twice, with the same prices.
+        days.dedup();
         if let Some(pair) = days.windows(2).find(|pair| pair[0].day == pair[1].day) {
-            return Err(bad(format!("{} is repeated", pair[0].day)));
+            return Err(bad(format!("{} has two different prices", pair[0].day)));
         }
         if let Some(bar) = days.iter().find(|bar| bar.day < first || bar.day > last) {
             return Err(bad(format!("{} is outside {first} to {last}", bar.day)));
@@ -61,10 +63,13 @@ impl Candles<'_> {
 impl Candle<'_> {
     fn into_bar(self) -> Result<DailyBar, UpstoxError> {
         let Self(time, open, high, low, close, volume, _) = self;
-        // A daily candle is stamped with midnight in India.
+        // A day is stamped with midnight in India or, in most histories from
+        // 2016 to 2018, with the time of its first trade.
         let day = time
-            .strip_suffix("T00:00:00+05:30")
-            .and_then(parse_date)
+            .strip_suffix("+05:30")
+            .and_then(|local| local.split_once('T'))
+            .filter(|(_, time)| time.len() == 8 && time.parse::<Time>().is_ok())
+            .and_then(|(day, _)| parse_date(day))
             .ok_or_else(|| bad("a daily price has an unexpected time".to_owned()))?;
         let price = |raw: &RawValue| {
             Decimal::from_str_exact(raw.get())
@@ -113,6 +118,21 @@ mod tests {
         );
     }
 
+    /// The shape of real histories around the years 2016 to 2018.
+    #[test]
+    fn the_time_of_the_first_trade_does_not_matter() {
+        let (bars, held) = read(
+            r#"["2025-04-03T09:51:00+05:30",11,12,9,11,5,0],
+               ["2025-04-02T09:15:00+05:30",10,12,9,11,5,0],
+               ["2025-04-02T00:00:00+05:30",10,12,9,11,5,0],
+               ["2025-04-01T00:00:00+05:30",10,12,9,11,5,0]"#,
+        )
+        .unwrap();
+        let days: Vec<_> = bars.iter().map(|bar| bar.day.to_string()).collect();
+        assert_eq!(days, ["2025-04-01", "2025-04-02", "2025-04-03"]);
+        assert_eq!(held, []);
+    }
+
     #[test]
     fn impossible_days_are_held() {
         let (bars, held) = read(
@@ -129,8 +149,9 @@ mod tests {
         let good = |day: &str| format!(r#"["{day}T00:00:00+05:30",10,12,9,11,5,0]"#);
         let cases = [
             good("2025-05-01"),
-            [good("2025-04-02"), good("2025-04-02")].join(","),
-            r#"["2025-04-01T09:15:00+05:30",10,12,9,11,5,0]"#.to_owned(),
+            good("2025-04-02") + r#",["2025-04-02T09:15:00+05:30",10,12,9,10,5,0]"#,
+            r#"["2025-04-01T25:15:00+05:30",10,12,9,11,5,0]"#.to_owned(),
+            r#"["2025-04-01+05:30",10,12,9,11,5,0]"#.to_owned(),
             r#"["2025-04-01T00:00:00+00:00",10,12,9,11,5,0]"#.to_owned(),
             r#"["2025-04-01T00:00:00+05:30","10",12,9,11,5,0]"#.to_owned(),
             r#"["2025-04-01T00:00:00+05:30",null,12,9,11,5,0]"#.to_owned(),

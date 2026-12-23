@@ -1,22 +1,33 @@
-//! Checks that this computer can reach Upstox, by reading a few days of one
-//! company's prices. It needs no account and stores nothing.
+//! Checks that this computer can reach Upstox and that StockStar understands
+//! its answers, by reading ten years of prices of five large companies. It
+//! needs no account and stores nothing.
 //!
 //! Run it with `cargo run -p stockstar-sources --example zz_probe`.
 
 use std::error::Error;
 
-use jiff::civil::date;
+use jiff::{Timestamp, ToSpan};
+use stockstar_core::to_india_time;
 use stockstar_sources::upstox::Upstox;
+
+const COMPANIES: [(&str, &str); 5] = [
+    ("Reliance Industries", "INE002A01018"),
+    ("Infosys", "INE009A01021"),
+    ("Tata Steel", "INE081A01020"),
+    ("HDFC Bank", "INE040A01034"),
+    ("Bajaj Finance", "INE296A01032"),
+];
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    // Reliance Industries, around its bonus issue of October 2024.
-    let isin = "INE002A01018".parse()?;
-    let (first, last) = (date(2024, 10, 24), date(2024, 10, 31));
-    for fetch in Upstox::new()?.daily_prices(&isin, first, last).await? {
-        for bar in fetch.bars {
-            println!("{}  {}", bar.day, bar.close);
-        }
+    let upstox = Upstox::new()?;
+    let last = to_india_time(Timestamp::now()).date().yesterday()?;
+    let first = last.checked_sub(10.years())?;
+    for (name, isin) in COMPANIES {
+        let fetches = upstox.daily_prices(&isin.parse()?, first, last).await?;
+        let days: usize = fetches.iter().map(|fetch| fetch.bars.len()).sum();
+        let held: usize = fetches.iter().map(|fetch| fetch.held.len()).sum();
+        println!("{name}: {days} days, {held} held back");
     }
     Ok(())
 }
