@@ -8,7 +8,7 @@ use std::{io::Write, sync::Arc};
 
 use anyhow::Result;
 use jiff::{Timestamp, ToSpan, civil::Date};
-use stockstar_core::{DailyBar, Isin, PriceFetch, to_india_time};
+use stockstar_core::{DailyBar, Isin, to_india_time};
 use stockstar_sources::upstox::{Upstox, UpstoxError};
 use stockstar_store::{CompanySummary, PriceHistory, PriceUpdate, Store};
 use thiserror::Error;
@@ -190,12 +190,15 @@ async fn collect(upstox: &Upstox, job: &Job) -> Result<PriceUpdate, Trouble> {
     let isin: &Isin = &job.company.isin;
     let mut fetches = Vec::new();
     let mut replace = false;
+    let mut rescaled = false;
     for gap in &job.gaps {
         let pages = upstox.daily_prices(isin, gap.first, gap.last).await?;
-        replace |= gap
-            .overlap
-            .as_ref()
-            .is_some_and(|stored| !still_holds(stored, &pages));
+        if let Some(stored) = &gap.overlap {
+            let mut bars = pages.iter().flat_map(|page| &page.bars);
+            let now = bars.find(|bar| bar.day == stored.day);
+            replace |= now.is_none_or(|now| !stored.same_prices(now));
+            rescaled |= now.is_some_and(|now| stored.is_rescaled(now));
+        }
         fetches.extend(pages);
     }
     if replace {
@@ -215,14 +218,8 @@ async fn collect(upstox: &Upstox, job: &Job) -> Result<PriceUpdate, Trouble> {
         asked_to: job.last,
         fetches,
         replace,
+        rescaled_on: rescaled.then_some(job.last),
     })
-}
-
-fn still_holds(stored: &DailyBar, pages: &[PriceFetch]) -> bool {
-    pages
-        .iter()
-        .flat_map(|page| &page.bars)
-        .any(|bar| bar.same_prices(stored))
 }
 
 #[cfg(test)]

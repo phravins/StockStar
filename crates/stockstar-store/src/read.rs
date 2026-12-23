@@ -7,6 +7,7 @@ use jiff::{
 use rusqlite::{Row, types::Type};
 use stockstar_core::{
     AccountingStandard, Basis, EntityKind, Figure, FilingDate, HeldFact, Isin, IsinOrigin, Period,
+    StoredFigure,
 };
 
 use crate::{Store, StoreError};
@@ -20,19 +21,6 @@ pub struct CompanySummary {
     pub filings: u32,
     /// The end of the latest period that any filing covers.
     pub last_period_end: Date,
-}
-
-/// A figure together with everything needed to trace it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredFigure {
-    pub figure: Figure,
-    pub standard: AccountingStandard,
-    pub audited: Option<bool>,
-    pub filed: FilingDate,
-    pub version: u32,
-    pub file_name: String,
-    pub sha256: String,
-    pub fetched_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +93,7 @@ impl Store {
             ), ranked AS (
                 SELECT g.metric, g.period_start, g.period_end, g.value, g.currency, g.tag,
                     k.standard, k.audited, k.filed_date, k.filed_time, k.filed_origin, k.version,
-                    s.file_name, s.sha256, s.fetched_at,
+                    k.isin_origin, s.file_name, s.sha256, s.fetched_at,
                     ROW_NUMBER() OVER (
                         PARTITION BY g.metric, g.period_end, COALESCE(g.period_start, '')
                         ORDER BY k.filed_date DESC, COALESCE(k.filed_time, '') DESC, k.id DESC
@@ -130,9 +118,10 @@ impl Store {
                 audited: row.get(7)?,
                 filed: filing_date(row, 8)?,
                 version: row.get(11)?,
-                file_name: row.get(12)?,
-                sha256: row.get(13)?,
-                fetched_at: parsed(row, 14)?,
+                isin_origin: parsed(row, 12)?,
+                file_name: row.get(13)?,
+                sha256: row.get(14)?,
+                fetched_at: parsed(row, 15)?,
             })
         })?;
         let mut figures: Vec<StoredFigure> = rows.collect::<Result<_, _>>()?;
@@ -210,7 +199,7 @@ fn conversion_error(index: usize, error: impl Error + Send + Sync + 'static) -> 
     rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(error))
 }
 
-fn parsed_or_null<T>(row: &Row, index: usize) -> rusqlite::Result<Option<T>>
+pub(crate) fn parsed_or_null<T>(row: &Row, index: usize) -> rusqlite::Result<Option<T>>
 where
     T: FromStr<Err: Error + Send + Sync + 'static>,
 {

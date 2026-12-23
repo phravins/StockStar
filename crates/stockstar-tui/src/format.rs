@@ -1,5 +1,5 @@
 use rust_decimal::{Decimal, RoundingStrategy};
-use stockstar_core::{Currency, Figure, Metric, MetricKind, Period, PeriodLength};
+use stockstar_core::{Currency, Figure, Metric, MetricKind};
 
 /// Writes a figure for reading: rupee amounts in crore, everything else in full.
 pub fn amount(figure: &Figure) -> String {
@@ -35,19 +35,6 @@ pub fn group_indian(value: Decimal) -> String {
     out + "." + fraction
 }
 
-pub fn period_title(period: &Period) -> String {
-    let end = period.end().strftime("%-d %b %Y");
-    let length = match period.length() {
-        None => return format!("At {end}"),
-        Some(PeriodLength::Quarter) => "Quarter",
-        Some(PeriodLength::HalfYear) => "Half year",
-        Some(PeriodLength::NineMonths) => "Nine months",
-        Some(PeriodLength::Year) => "Year",
-        Some(PeriodLength::Other) => return format!("Period {period}"),
-    };
-    format!("{length} to {end}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,13 +52,5 @@ mod tests {
         for (raw, expected) in cases {
             assert_eq!(group_indian(raw.parse().unwrap()), expected);
         }
-    }
-
-    #[test]
-    fn titles_periods() {
-        let title = |raw: &str| period_title(&raw.parse().unwrap());
-        assert_eq!(title("2025-04-01..2025-06-30"), "Quarter to 30 Jun 2025");
-        assert_eq!(title("2024-04-01..2025-03-31"), "Year to 31 Mar 2025");
-        assert_eq!(title("2025-03-31"), "At 31 Mar 2025");
     }
 }

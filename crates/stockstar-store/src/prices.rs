@@ -2,7 +2,11 @@ use jiff::{Timestamp, civil::Date};
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use stockstar_core::{DailyBar, HeldBar, Isin, PriceFetch, SourceKind};
 
-use crate::{Store, StoreError, read::parsed, write::instant};
+use crate::{
+    Store, StoreError,
+    read::{parsed, parsed_or_null},
+    write::instant,
+};
 
 /// What is known about a company's price history.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +17,8 @@ pub struct PriceHistory {
     pub first: Option<DailyBar>,
     pub last: Option<DailyBar>,
     pub days: u32,
+    /// When past prices were last found to be on a new scale, as after a bonus.
+    pub rescaled_on: Option<Date>,
     pub held: Vec<HeldBar>,
 }
 
@@ -25,6 +31,8 @@ pub struct PriceUpdate {
     /// Drops the stored history first. Used when the source has changed past
     /// prices, because old and new prices must not be mixed.
     pub replace: bool,
+    /// The day on which the prices were found to be on a new scale, if they were.
+    pub rescaled_on: Option<Date>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,14 +45,15 @@ pub struct StoredBar {
 
 impl Store {
     pub fn price_history(&self, isin: &Isin) -> Result<Option<PriceHistory>, StoreError> {
-        let sql = "SELECT asked_from, asked_to,
+        let sql = "SELECT asked_from, asked_to, rescaled_on,
                        (SELECT COUNT(*) FROM price_bar b WHERE b.isin = h.isin)
                    FROM price_history h WHERE isin = ?1";
         let history = self.db.query_row(sql, [isin.as_str()], |row| {
             Ok(PriceHistory {
                 asked_from: parsed(row, 0)?,
                 asked_to: parsed(row, 1)?,
-                days: row.get(2)?,
+                rescaled_on: parsed_or_null(row, 2)?,
+                days: row.get(3)?,
                 first: None,
                 last: None,
                 held: Vec::new(),
@@ -97,23 +106,48 @@ impl Store {
         Ok(bars)
     }
 
+    /// Every stored day from `first` on, oldest first.
+    pub fn prices_since(&self, isin: &Isin, first: Date) -> Result<Vec<DailyBar>, StoreError> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT day, open, high, low, close, volume FROM price_bar
+             WHERE isin = ?1 AND day >= ?2 ORDER BY day",
+        )?;
+        let rows = statement.query_map([isin.as_str(), &first.to_string()], bar)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn save_prices(&mut self, isin: &Isin, update: &PriceUpdate) -> Result<(), StoreError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Outlives the history it was found in.
+        let known: Option<Option<String>> = tx
+            .query_row(
+                "SELECT rescaled_on FROM price_history WHERE isin = ?1",
+                [isin.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let rescaled_on = update
+            .rescaled_on
+            .map(|day| day.to_string())
+            .or(known.flatten());
         if update.replace {
             // The fetches and prices go with it.
             tx.execute("DELETE FROM price_history WHERE isin = ?1", [isin.as_str()])?;
         }
         tx.execute(
-            "INSERT INTO price_history (isin, asked_from, asked_to) VALUES (?1, ?2, ?3)
+            "INSERT INTO price_history (isin, asked_from, asked_to, rescaled_on)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (isin) DO UPDATE SET
                  asked_from = MIN(asked_from, excluded.asked_from),
-                 asked_to = MAX(asked_to, excluded.asked_to)",
+                 asked_to = MAX(asked_to, excluded.asked_to),
+                 rescaled_on = excluded.rescaled_on",
             params![
                 isin.as_str(),
                 update.asked_from.to_string(),
                 update.asked_to.to_string(),
+                rescaled_on,
             ],
         )?;
         for fetch in &update.fetches {

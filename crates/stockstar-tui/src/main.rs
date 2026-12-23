@@ -83,6 +83,14 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         days: u32,
     },
+    /// Rate companies from 1 to 5 stars, or say what is missing
+    Rate {
+        /// ISIN or symbol, for the full account [default: a list of all companies]
+        company: Option<String>,
+        /// standalone or consolidated [default: consolidated, if stored]
+        #[arg(long)]
+        basis: Option<Basis>,
+    },
     /// Compare stored figures with published ones that you typed into TOML files
     Verify {
         #[arg(required = true)]
@@ -166,6 +174,13 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<Outcome> {
         }
         Command::Prices { company, days } => {
             commands::prices::show(&open_store(db)?, &company, days, Timestamp::now(), out)
+        }
+        Command::Rate { company, basis } => {
+            let (store, now) = (open_store(db)?, Timestamp::now());
+            match company {
+                Some(company) => commands::rate::one(&store, &company, basis, now, out),
+                None => commands::rate::all(&store, basis, now, out),
+            }
         }
         Command::Verify { files } => commands::verify::run(&open_store(db)?, &files, out),
     }

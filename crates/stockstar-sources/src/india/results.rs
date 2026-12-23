@@ -487,9 +487,7 @@ fn usable_period(metric: Metric, period: Option<Period>) -> Result<Period, Strin
     match (metric.kind(), period) {
         (MetricKind::Flow | MetricKind::PerShare, Period::Duration { .. }) => Ok(period),
         (MetricKind::Balance, Period::Instant(_)) => Ok(period),
-        // Results filings print share capital beside the income statement, so
-        // it comes with a duration although it is the position at the end.
-        (MetricKind::ShareCapital, _) => Ok(Period::Instant(period.end())),
+        (MetricKind::EndOfPeriod, _) => Ok(Period::Instant(period.end())),
         (MetricKind::Balance, _) => Err(format!("it covers {period} instead of one date")),
         (_, _) => Err(format!("it is dated {period} instead of covering a period")),
     }

@@ -9,12 +9,13 @@ mod isin;
 mod metric;
 mod period;
 mod price;
+pub mod rating;
 mod text;
 
 pub use date::{from_india_time, parse_date, to_india_time};
 pub use filing::{
     AccountingStandard, Basis, Currency, DateOrigin, EntityKind, Figure, FilingDate, FilingRecord,
-    HeldFact, IsinOrigin, SourceKind, SourceRecord, UnknownCode,
+    HeldFact, IsinOrigin, SourceKind, SourceRecord, StoredFigure, UnknownCode,
 };
 pub use isin::{Isin, IsinError};
 pub use metric::{Metric, MetricKind};

@@ -328,6 +328,7 @@ fn prices(first: &str, last: &str, bars: &[(&str, &str)]) -> PriceUpdate {
             held: Vec::new(),
         }],
         replace: false,
+        rescaled_on: None,
     }
 }
 
@@ -408,6 +409,43 @@ fn replacing_prices_leaves_none_of_the_old_ones() {
     assert_eq!(closes(&store), ["2025-04-03 5.5"]);
     let history = store.price_history(&isin(COMPANY)).unwrap().unwrap();
     assert_eq!(history.asked_from, date("2025-04-02"));
+}
+
+#[test]
+fn the_day_of_a_new_scale_is_kept() {
+    let mut store = store_with_company();
+    let mut update = prices("2025-04-01", "2025-04-04", &[("2025-04-01", "10")]);
+    let mut save = |replace: bool, rescaled_on: Option<&str>| {
+        update.replace = replace;
+        update.rescaled_on = rescaled_on.map(date);
+        store.save_prices(&isin(COMPANY), &update).unwrap();
+        let history = store.price_history(&isin(COMPANY)).unwrap().unwrap();
+        history.rescaled_on.map(|day| day.to_string())
+    };
+    assert_eq!(save(false, None), None);
+    let first = Some("2025-04-04".to_owned());
+    assert_eq!(save(true, Some("2025-04-04")), first);
+    // Neither more days nor a corrected history make it forgotten.
+    assert_eq!(save(false, None), first);
+    assert_eq!(save(true, None), first);
+    assert_eq!(save(true, Some("2025-05-05")), Some("2025-05-05".into()));
+}
+
+#[test]
+fn prices_can_be_read_from_a_day_on() {
+    let mut store = store_with_company();
+    let days = [
+        ("2025-04-01", "10"),
+        ("2025-04-03", "11"),
+        ("2025-04-04", "12"),
+    ];
+    let update = prices("2025-04-01", "2025-04-04", &days);
+    store.save_prices(&isin(COMPANY), &update).unwrap();
+    let since = store
+        .prices_since(&isin(COMPANY), date("2025-04-02"))
+        .unwrap();
+    let days: Vec<_> = since.iter().map(|bar| bar.day.to_string()).collect();
+    assert_eq!(days, ["2025-04-03", "2025-04-04"]);
 }
 
 #[test]

@@ -116,6 +116,12 @@ impl Desk {
             .collect()
     }
 
+    fn rescaled_on(&self) -> Option<String> {
+        let isin = "INE0SYNTH010".parse().unwrap();
+        let history = self.store.price_history(&isin).unwrap().unwrap();
+        history.rescaled_on.map(|day| day.to_string())
+    }
+
     fn stored(&self) -> Vec<String> {
         let isin = "INE0SYNTH010".parse().unwrap();
         let bars = self.store.latest_prices(&isin, 100).unwrap();
@@ -233,6 +239,18 @@ async fn changed_history_is_fetched_again_in_full() {
         "2025-06-05 51",
     ];
     assert_eq!(desk.stored(), expected);
+    assert_eq!(desk.rescaled_on().as_deref(), Some("2025-06-05"));
+}
+
+#[tokio::test]
+async fn a_corrected_price_is_not_a_new_scale() {
+    let mut desk = Desk::new(&THREE_DAYS).await;
+    desk.fetch(THURSDAY, Some("2025-06-01")).await;
+    desk.trade(&[("2025-06-04", "99.10"), ("2025-06-05", "98")]);
+    let (_, text) = desk.fetch(FRIDAY, None).await;
+    assert!(text.contains("past prices have changed"), "{text}");
+    assert_eq!(desk.stored()[2], "2025-06-04 99.1");
+    assert_eq!(desk.rescaled_on(), None);
 }
 
 #[tokio::test]

@@ -107,6 +107,36 @@ fn reads_a_bank_filing_with_a_loss() {
     assert_eq!(record.filed.origin, DateOrigin::User);
 }
 
+/// What only banks state: reserves in place of one equity figure, and bad loans
+/// that are dated with the whole period although they are a position at its end.
+#[test]
+fn reads_the_balance_sheet_of_a_bank() {
+    let extra = r#"
+  <context id="OneI">
+    <entity><identifier scheme="http://www.example.com">999002</identifier></entity>
+    <period><instant>2024-06-30</instant></period>
+  </context>
+  <in-bse-fin:CapitalAndLiabilities contextRef="OneI" unitRef="INR">900</in-bse-fin:CapitalAndLiabilities>
+  <in-bse-fin:ReservesAndSurplus contextRef="OneI" unitRef="INR">80</in-bse-fin:ReservesAndSurplus>
+  <in-bse-fin:GrossNonPerformingAssets contextRef="OneD" unitRef="INR">12</in-bse-fin:GrossNonPerformingAssets>
+  <in-bse-fin:NonPerformingAssets contextRef="OneD" unitRef="INR">5</in-bse-fin:NonPerformingAssets>
+  <in-bse-fin:NonPerformingAssets contextRef="FourD" unitRef="INR">5</in-bse-fin:NonPerformingAssets>
+</xbrl>"#;
+    let text = BANK.replace("</xbrl>", extra);
+    let results = ResultsFile::parse(&file("bank.xml", &text), None).unwrap();
+    assert_eq!(results.held, []);
+    let expected = [
+        (Metric::EquityAndLiabilities, "900"),
+        (Metric::ReservesAndSurplus, "80"),
+        (Metric::GrossBadLoans, "12"),
+        (Metric::NetBadLoans, "5"),
+    ];
+    for (metric, amount) in expected {
+        let found = value(&results, metric, "2024-06-30");
+        assert_eq!(found.as_deref(), Some(amount), "{metric}");
+    }
+}
+
 #[test]
 fn conflicting_values_are_held() {
     let text = COMPANY.replace(

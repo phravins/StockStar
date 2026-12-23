@@ -133,3 +133,19 @@ fn raw_inspection_works_on_files_that_cannot_be_imported() {
     let (_, text) = desk.run(&["companies"], None);
     assert!(text.contains("No companies yet"), "{text}");
 }
+
+#[test]
+fn rate_says_what_is_missing() {
+    let desk = Desk::new();
+    let (ok, text) = desk.run(&["rate"], None);
+    assert!(ok && text.contains("No companies yet"), "{text}");
+    let filing = desk.file("INDAS_1_25042025183000_WEB.xml", COMPANY);
+    desk.run(&["import"], Some(&filing));
+    let (ok, text) = desk.run(&["rate", "exampleind"], None);
+    assert!(ok, "{text}");
+    for part in ["No rating", "3 full years in a row", "No daily prices"] {
+        assert!(text.contains(part), "{part} is not in\n{text}");
+    }
+    let (ok, text) = desk.run(&["rate"], None);
+    assert!(ok && text.contains("no rating"), "{text}");
+}

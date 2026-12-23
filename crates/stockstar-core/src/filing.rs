@@ -195,6 +195,20 @@ pub struct Figure {
     pub tag: String,
 }
 
+/// A figure together with everything needed to trace it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFigure {
+    pub figure: Figure,
+    pub standard: AccountingStandard,
+    pub audited: Option<bool>,
+    pub filed: FilingDate,
+    pub isin_origin: IsinOrigin,
+    pub version: u32,
+    pub file_name: String,
+    pub sha256: String,
+    pub fetched_at: Timestamp,
+}
+
 /// A value that was found but could not be used safely. It is kept with its
 /// reason so that a gap can be explained, and it is never scored.
 #[derive(Debug, Clone, PartialEq, Eq)]

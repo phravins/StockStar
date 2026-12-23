@@ -2,13 +2,10 @@ use std::io::Write;
 
 use anyhow::{Result, bail};
 use jiff::civil::Date;
-use stockstar_core::Basis;
+use stockstar_core::{Basis, StoredFigure};
 use stockstar_store::{CompanySummary, Store};
 
-use crate::{
-    Outcome,
-    format::{amount, period_title},
-};
+use crate::{Outcome, format::amount};
 
 pub fn companies(store: &Store, out: &mut impl Write) -> Result<Outcome> {
     let companies = store.companies()?;
@@ -55,6 +52,27 @@ pub(super) fn write_heading(company: &CompanySummary, out: &mut impl Write) -> R
     Ok(())
 }
 
+/// The figures on the given basis, or else on the first basis that has any.
+/// Consolidated comes first, because the shares are a part of the whole group.
+pub(super) fn figures_in_force(
+    store: &Store,
+    company: &CompanySummary,
+    basis: Option<Basis>,
+    as_of: Option<Date>,
+) -> Result<Option<(Basis, Vec<StoredFigure>)>> {
+    let choices = match &basis {
+        Some(basis) => std::slice::from_ref(basis),
+        None => &[Basis::Consolidated, Basis::Standalone][..],
+    };
+    for &basis in choices {
+        let figures = store.figures(&company.isin, basis, as_of)?;
+        if !figures.is_empty() {
+            return Ok(Some((basis, figures)));
+        }
+    }
+    Ok(None)
+}
+
 pub fn figures(
     store: &Store,
     company: &str,
@@ -63,19 +81,7 @@ pub fn figures(
     out: &mut impl Write,
 ) -> Result<Outcome> {
     let company = find(store, company)?;
-    let choices = match &basis {
-        Some(basis) => std::slice::from_ref(basis),
-        None => &[Basis::Consolidated, Basis::Standalone][..],
-    };
-    let mut chosen = None;
-    for &basis in choices {
-        let figures = store.figures(&company.isin, basis, as_of)?;
-        if !figures.is_empty() {
-            chosen = Some((basis, figures));
-            break;
-        }
-    }
-    let Some((basis, figures)) = chosen else {
+    let Some((basis, figures)) = figures_in_force(store, &company, basis, as_of)? else {
         bail!(
             "no figures are stored for {} with these options",
             company.name
@@ -93,7 +99,7 @@ pub fn figures(
         let figure = &stored.figure;
         if period != Some(figure.period) {
             period = Some(figure.period);
-            writeln!(out, "\n{}", period_title(&figure.period))?;
+            writeln!(out, "\n{}", figure.period.title())?;
         }
         writeln!(
             out,

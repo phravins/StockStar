@@ -77,6 +77,22 @@ impl Period {
     }
 }
 
+impl Period {
+    /// The period in words, for example "Year to 31 Mar 2025".
+    pub fn title(&self) -> String {
+        let end = self.end().strftime("%-d %b %Y");
+        let length = match self.length() {
+            None => return format!("At {end}"),
+            Some(PeriodLength::Quarter) => "Quarter",
+            Some(PeriodLength::HalfYear) => "Half year",
+            Some(PeriodLength::NineMonths) => "Nine months",
+            Some(PeriodLength::Year) => "Year",
+            Some(PeriodLength::Other) => return format!("Period {self}"),
+        };
+        format!("{length} to {end}")
+    }
+}
+
 impl fmt::Display for Period {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -135,6 +151,19 @@ mod tests {
             assert_eq!(period(raw).length(), Some(expected), "{raw}");
         }
         assert_eq!(period("2025-03-31").length(), None);
+    }
+
+    #[test]
+    fn titles_periods() {
+        assert_eq!(
+            period("2025-04-01..2025-06-30").title(),
+            "Quarter to 30 Jun 2025"
+        );
+        assert_eq!(
+            period("2024-04-01..2025-03-31").title(),
+            "Year to 31 Mar 2025"
+        );
+        assert_eq!(period("2025-03-31").title(), "At 31 Mar 2025");
     }
 
     #[test]
