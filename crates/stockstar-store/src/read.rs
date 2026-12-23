@@ -43,26 +43,31 @@ pub struct StoredFiling {
 
 impl Store {
     pub fn companies(&self) -> Result<Vec<CompanySummary>, StoreError> {
-        self.query_companies(None)
+        self.query_companies(None, false)
     }
 
     /// Finds companies by exact ISIN or symbol, ignoring case. One symbol can
     /// match two ISINs when the ISIN changed after a share split, and it can be
     /// used both in India and in the United States.
     pub fn find_companies(&self, isin_or_symbol: &str) -> Result<Vec<CompanySummary>, StoreError> {
-        self.query_companies(Some(isin_or_symbol.trim().to_ascii_uppercase()))
+        self.query_companies(Some(isin_or_symbol.trim().to_ascii_uppercase()), false)
     }
 
-    fn query_companies(&self, wanted: Option<String>) -> Result<Vec<CompanySummary>, StoreError> {
+    pub(crate) fn query_companies(
+        &self,
+        wanted: Option<String>,
+        only_watched: bool,
+    ) -> Result<Vec<CompanySummary>, StoreError> {
         let sql = "
             SELECT c.share, c.name, c.symbol, NULLIF(c.entity_kind, 'unknown'),
                 COUNT(f.id), MAX(f.period_end), n.form, n.period_end, n.filed_date
             FROM company c LEFT JOIN filing f ON f.share = c.share
             LEFT JOIN newer_filing n ON n.share = c.share
-            WHERE ?1 IS NULL OR c.share = ?1 OR c.symbol = ?1
+            WHERE (?1 IS NULL OR c.share = ?1 OR c.symbol = ?1)
+                AND (NOT ?2 OR c.share IN (SELECT share FROM watched))
             GROUP BY c.share ORDER BY c.name, c.share";
         let mut statement = self.db.prepare_cached(sql)?;
-        let rows = statement.query_map([wanted], |row| {
+        let rows = statement.query_map((wanted, only_watched), |row| {
             let form: Option<String> = row.get(6)?;
             let newer = match form {
                 Some(form) => Some(NewerFiling {

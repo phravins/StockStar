@@ -82,6 +82,11 @@ impl Store {
             None => next_version(&tx, filing, &period_end)?,
         };
         add_company(&tx, filing)?;
+        // Nobody imports the results of a company without an interest in it.
+        tx.execute(
+            "INSERT INTO watched (share) VALUES (?1) ON CONFLICT DO NOTHING",
+            [filing.share.as_str()],
+        )?;
         let source_file_id = insert_source(&tx, &filing.source)?;
         let filing_id = insert(&tx, filing, source_file_id, &period_end, version)?;
         refresh_company(&tx, filing, filing_id)?;
@@ -208,6 +213,11 @@ pub(crate) fn follow_new_isins(tx: &Transaction) -> Result<(), StoreError> {
                      WHERE n.share = ?2 AND n.basis = filing.basis
                          AND n.period_end = filing.period_end), 0)
              WHERE share = ?1",
+            both,
+        )?;
+        tx.execute(
+            "INSERT INTO watched SELECT ?2 FROM watched WHERE share = ?1
+             ON CONFLICT DO NOTHING",
             both,
         )?;
         tx.execute("DELETE FROM company WHERE share = ?1", [old.as_str()])?;

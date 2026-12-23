@@ -36,7 +36,7 @@ pub fn companies(store: &Store, out: &mut impl Write) -> Result<Outcome> {
     Ok(Outcome::Good)
 }
 
-pub(super) fn find(store: &Store, company: &str) -> Result<CompanySummary> {
+pub fn find(store: &Store, company: &str) -> Result<CompanySummary> {
     let mut found = store.find_companies(company)?;
     // A symbol that is used in both countries stands for the share in India.
     let is_in_india = |found: &CompanySummary| found.share.market() == Market::India;
@@ -78,7 +78,7 @@ pub(super) fn write_heading(company: &CompanySummary, out: &mut impl Write) -> R
 
 /// The figures on the given basis, or else on the first basis that has any.
 /// Consolidated comes first, because the shares are a part of the whole group.
-pub(super) fn figures_in_force(
+pub fn figures_in_force(
     store: &Store,
     company: &CompanySummary,
     basis: Option<Basis>,

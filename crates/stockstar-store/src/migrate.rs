@@ -10,6 +10,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0004_rescaled_prices.sql"),
     include_str!("../migrations/0005_all_shares.sql"),
     include_str!("../migrations/0006_bse_and_us.sql"),
+    include_str!("../migrations/0007_watchlist.sql"),
 ];
 
 pub(crate) fn run(db: &mut Connection) -> Result<(), StoreError> {

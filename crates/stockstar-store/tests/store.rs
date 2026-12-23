@@ -794,4 +794,49 @@ fn an_older_database_keeps_its_results() {
     assert_eq!(filings[0].held.len(), 1);
     // The prices lack the ones of BSE, so they are fetched again.
     assert_eq!(store.price_history(&company).unwrap(), None);
+    // What was there before the dashboard came starts on its watchlist.
+    assert_eq!(watched(&store), [COMPANY]);
+}
+
+fn watched(store: &Store) -> Vec<String> {
+    let watchlist = store.watchlist().unwrap().into_iter();
+    watchlist.map(|company| company.share.to_string()).collect()
+}
+
+#[test]
+fn a_company_can_be_put_on_the_watchlist_and_taken_off() {
+    let mut store = Store::open_in_memory().unwrap();
+    let (one, two) = (
+        listing(COMPANY, "ONE", "ONE LTD"),
+        listing(OTHER, "TWO", "TWO LTD"),
+    );
+    store.add_companies(&[one, two]).unwrap();
+    assert_eq!(watched(&store), Vec::<String>::new());
+    store.watch(&share(OTHER)).unwrap();
+    store.watch(&share(OTHER)).unwrap();
+    // Nothing is known about this one.
+    store.watch(&share("US:AAPL")).unwrap();
+    assert_eq!(watched(&store), [OTHER]);
+
+    // Importing results shows an interest in the company.
+    let file = filing("a.xml", Q4, "2025-04-25", &[(Metric::Revenue, Q4, "100")]);
+    store.save_filing(&file, false).unwrap();
+    assert_eq!(watched(&store), [COMPANY, OTHER]);
+    store.unwatch(&share(COMPANY)).unwrap();
+    assert_eq!(watched(&store), [OTHER]);
+    assert_eq!(store.filings(&share(COMPANY)).unwrap().len(), 1);
+}
+
+#[test]
+fn the_watchlist_follows_a_share_to_its_new_isin() {
+    let (old, new) = ("INE002A01018", "INE002A01026");
+    let mut store = Store::open_in_memory().unwrap();
+    let before = listing(old, "SPLIT", "SPLIT LTD");
+    store.add_companies(&[before]).unwrap();
+    store.watch(&share(old)).unwrap();
+    let after = listing(new, "SPLIT", "SPLIT LTD");
+    store
+        .save_listings(Market::India, &[after], LISTED.parse().unwrap())
+        .unwrap();
+    assert_eq!(watched(&store), [new]);
 }

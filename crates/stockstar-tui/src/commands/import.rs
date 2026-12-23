@@ -74,7 +74,7 @@ pub fn run(store: &mut Store, args: ImportArgs, out: &mut impl Write) -> Result<
     Ok(Outcome::Problems)
 }
 
-pub(super) fn downloads() -> Result<PathBuf> {
+pub fn downloads() -> Result<PathBuf> {
     let dirs = directories::UserDirs::new().context("cannot find your home folder")?;
     // Linux without a desktop does not say which folder it is.
     let folder = match dirs.download_dir() {
@@ -84,7 +84,7 @@ pub(super) fn downloads() -> Result<PathBuf> {
     Ok(folder)
 }
 
-fn xml_files(folder: &Path) -> Result<Vec<PathBuf>> {
+pub fn xml_files(folder: &Path) -> Result<Vec<PathBuf>> {
     let entries = folder
         .read_dir()
         .with_context(|| format!("cannot read {}", folder.display()))?;
@@ -102,20 +102,22 @@ fn xml_files(folder: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn is_no_result(error: &anyhow::Error) -> bool {
+pub fn is_no_result(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref(),
         Some(ImportError::NotResults(_) | ImportError::Xbrl(_))
     )
 }
 
-enum Imported {
+pub enum Imported {
     Stored,
     /// The same file is already there.
     Known,
 }
 
-fn import_one(
+/// Reads one file and stores its results. Only the options in `args` count here,
+/// and not its files.
+pub fn import_one(
     store: &mut Store,
     path: &Path,
     args: &ImportArgs,

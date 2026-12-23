@@ -10,7 +10,7 @@ use stockstar_store::PriceUpdate;
 use super::*;
 
 /// 23 December 2026 in India.
-const NOW: &str = "2026-12-23T06:00:00Z";
+pub const NOW: &str = "2026-12-23T06:00:00Z";
 const ISIN: &str = "INE0SYNTH010";
 
 fn date(raw: &str) -> Date {
@@ -67,7 +67,7 @@ fn file(store: &mut Store, basis: Basis, end: &str, figures: &[(Metric, i64)]) {
     store.save_filing(&record, false).unwrap();
 }
 
-fn store_with_results(latest_profit: i64) -> Store {
+pub fn store_with_results(latest_profit: i64) -> Store {
     use Metric::*;
     let mut store = Store::open_in_memory().unwrap();
     let years = [("2024-03-31", 3500, 300), ("2025-03-31", 4000, 400)];
@@ -93,7 +93,7 @@ fn store_with_results(latest_profit: i64) -> Store {
 }
 
 /// The price is 100 rupees on every weekday of two years.
-fn trade(store: &mut Store) {
+pub fn trade(store: &mut Store) {
     let (first, last) = (date("2024-12-23"), date("2026-12-22"));
     let open = |day: &Date| !matches!(day.weekday(), Weekday::Saturday | Weekday::Sunday);
     let days = first.series(1.day()).take_while(|day| *day <= last);

@@ -23,13 +23,18 @@ cargo run -- --db test.db search tata steel
 | [`stockstar-sources`](../crates/stockstar-sources) | One adapter per data source: Upstox, DoltHub, the SEC and XBRL files |
 | [`stockstar-store`](../crates/stockstar-store) | SQLite schema, migrations and queries |
 | [`stockstar-export`](../crates/stockstar-export) | PDF, Excel and CSV files |
-| [`stockstar-tui`](../crates/stockstar-tui) | The `stockstar` program |
+| [`stockstar-tui`](../crates/stockstar-tui) | The `stockstar` program: the commands, and the dashboard in `src/dashboard` |
 
 ```
 source ──> stockstar-sources ──> checks in stockstar-core ──> stockstar-store
                                                                    │
            terminal, PDF, Excel, CSV <── rating in stockstar-core <┘
 ```
+
+The dashboard reads the local database only, so its screens never wait. What needs the network
+or takes time goes to `worker.rs`, which has threads and database connections of its own and
+reports back over a channel. A stored company opens in less than 200 ms; that is the limit for
+every change.
 
 ## Rules of the code
 
@@ -53,9 +58,10 @@ cargo test --workspace --locked
 cargo deny --locked check && cargo audit
 ```
 
-The tests talk to stand-ins for Upstox, DoltHub and the SEC on your own computer. To check
-the real connection to Upstox with five companies, run
-`cargo run -p stockstar-sources --example zz_probe`.
+The tests of the dashboard press keys and read the screen that it draws in memory
+([`tests.rs`](../crates/stockstar-tui/src/dashboard/tests.rs)). The others talk to stand-ins
+for Upstox, DoltHub and the SEC on your own computer. To check the real connection to Upstox
+with five companies, run `cargo run -p stockstar-sources --example zz_probe`.
 
 A new command or option has to be described in [`commands.md`](commands.md), or a test fails.
 

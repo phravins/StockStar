@@ -10,7 +10,7 @@ use anyhow::Result;
 use jiff::{Timestamp, ToSpan, civil::Date};
 use stockstar_core::{Listing, Market, to_india_time};
 use stockstar_sources::sec::{Filed, Sec, SecError};
-use stockstar_store::Store;
+use stockstar_store::{Store, StoredFiling};
 
 use super::shares::resolve;
 use crate::Outcome;
@@ -92,25 +92,21 @@ pub fn needed(
         )?;
         return Ok(Outcome::Good);
     }
-    let ends = period_ends(to_india_time(now).date());
     writeln!(out, "{} ({}, {})\n", share.name, share.symbol, share.id)?;
-    let mut missing = Vec::new();
-    for end in &ends {
+    let quarters = quarters(&filings, now);
+    for (end, stored) in &quarters {
         let quarter = end.strftime("quarter to %-d %B %Y");
-        let mut stored = filings.iter().filter(|filing| filing.period.end() == *end);
-        match stored.next() {
+        match stored {
             Some(filing) => writeln!(
                 out,
                 "  stored   {quarter}, {}, filed {}",
                 filing.basis, filing.filed.date
             )?,
-            None => {
-                missing.push(*end);
-                writeln!(out, "  MISSING  {quarter}")?;
-            }
+            None => writeln!(out, "  MISSING  {quarter}")?,
         }
     }
-    if missing.is_empty() {
+    let pages = pages(&share, &quarters);
+    if pages.is_empty() {
         writeln!(
             out,
             "\nEverything a rating needs is stored. Run: stockstar rate {}",
@@ -118,13 +114,7 @@ pub fn needed(
         )?;
         return Ok(Outcome::Good);
     }
-    let (exchange, pages) = if share.venue.on_nse() {
-        ("NSE", nse_pages(&share.symbol, &missing))
-    } else {
-        let code = share.bse_code.as_deref().unwrap_or(&share.symbol);
-        let find = format!("look up {code} and go to its financial results");
-        ("BSE", vec![(find, "https://www.bseindia.com".to_owned())])
-    };
+    let exchange = if share.venue.on_nse() { "NSE" } else { "BSE" };
     writeln!(
         out,
         "\nThe exact figures are in the files that the company sent to {exchange}:\n  1. Open"
@@ -140,16 +130,41 @@ pub fn needed(
          3. Run: stockstar import\n     \
             It reads all results files in your Downloads folder."
     )?;
-    // Every page has to open, not only the first.
-    let opened = |(_, page): &(String, String)| open_page(page);
-    let failed = open && pages.iter().filter(|page| !opened(page)).count() > 0;
-    if failed {
+    if open && !open_all(&pages) {
         writeln!(
             out,
             "\nThe browser could not be started; please open the address yourself"
         )?;
     }
     Ok(Outcome::Good)
+}
+
+/// The quarters whose results a rating of a company in India needs, each with
+/// the stored filing, if there is one.
+pub fn quarters(filings: &[StoredFiling], now: Timestamp) -> Vec<(Date, Option<&StoredFiling>)> {
+    let ends = period_ends(to_india_time(now).date()).into_iter();
+    let stored = |end| filings.iter().find(|filing| filing.period.end() == end);
+    ends.map(|end| (end, stored(end))).collect()
+}
+
+/// The pages of the exchange with the missing ones of these results, each with
+/// what to look for there. There are none when nothing is missing.
+pub fn pages(share: &Listing, quarters: &[(Date, Option<&StoredFiling>)]) -> Vec<(String, String)> {
+    let missing = quarters.iter().filter(|(_, stored)| stored.is_none());
+    let missing: Vec<Date> = missing.map(|(end, _)| *end).collect();
+    if share.venue.on_nse() || missing.is_empty() {
+        return nse_pages(&share.symbol, &missing);
+    }
+    let code = share.bse_code.as_deref().unwrap_or(&share.symbol);
+    let find = format!("look up {code} and go to its financial results");
+    vec![(find, "https://www.bseindia.com".to_owned())]
+}
+
+/// Opens the pages in the browser, and tells whether all of them could be.
+pub fn open_all(pages: &[(String, String)]) -> bool {
+    // Every page has to open, not only the first.
+    let failed = pages.iter().filter(|(_, page)| !open_page(page));
+    failed.count() == 0
 }
 
 /// The last three financial years whose results are due, and the last quarter

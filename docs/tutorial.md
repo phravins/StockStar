@@ -3,6 +3,9 @@
 This tutorial takes you from the first start to a rated company with a PDF report. It takes
 about ten minutes. You need no experience with terminals.
 
+Every step works in two ways: in the [dashboard](dashboard.md), with a few keys, or with a
+command. Use what you like better, and mix them as you want.
+
 The company here, Saffron Industries, is made up. Use a real one in its place, such as
 `TATASTEEL`, and your terminal shows the real numbers.
 
@@ -41,14 +44,27 @@ If StockStar is not on your computer yet, [install it](install.md) first.
 $ stockstar
 ```
 
-![The start screen with the logo and all commands](images/start.png)
+This opens the dashboard. It is empty at first and says what to do. The line at the bottom
+always shows the keys that work, and **q** leaves.
 
-This lists all commands. Every command also explains itself, for example with
-`stockstar help fetch`.
+![The dashboard with five companies](images/dashboard-watchlist.png)
+
+For the commands, leave the dashboard and type:
+
+```console
+$ stockstar --help
+```
+
+![The logo and all commands](images/start.png)
+
+Every command also explains itself, for example with `stockstar help fetch`.
 
 ## 3. Find a company
 
-Type a part of its name:
+**Dashboard:** press **a** and type a part of the name. Pick the company with **↓** and press
+Enter. It is on your watchlist now.
+
+**Command:**
 
 ```console
 $ stockstar search saffron
@@ -61,6 +77,11 @@ The first column is the **symbol**. You use it in all other commands. Capital le
 matter.
 
 ## 4. Get its prices
+
+**Dashboard:** nothing to do. The prices of a new company come at once, and later ones each time
+you open the dashboard. **Enter** opens the company, and **3** shows its charts.
+
+**Command:**
 
 ```console
 $ stockstar fetch SAFFRONIND
@@ -88,7 +109,12 @@ exchange. They should be close to each other.
 
 A rating needs the results of the company: revenue, profit, debt and so on. In India the exact
 figures are in files that the company sends to the exchange. The exchanges do not let programs
-collect them, so you download them yourself. StockStar tells you which ones it needs:
+collect them, so you download them yourself. StockStar tells you which ones it needs.
+
+**Dashboard:** open the company and press **4**. The list at the top shows what is missing, and
+**o** opens the right pages of the exchange in your browser.
+
+**Command:** `--open` opens the same pages.
 
 ```console
 $ stockstar results SAFFRONIND --open
@@ -100,7 +126,7 @@ SAFFRON INDUSTRIES LIMITED (SAFFRONIND, INE034Q01017)
   MISSING  quarter to 31 March 2024
 ```
 
-`--open` also opens the right pages of the exchange in your browser. NSE has two:
+NSE has two pages:
 
 | Quarter | Page on NSE |
 | --- | --- |
@@ -116,7 +142,12 @@ There:
 3. Leave the files in your Downloads folder and **keep their names**, because the names hold
    the filing date.
 
-Then let StockStar read them:
+Then let StockStar read them.
+
+**Dashboard:** press **6**, and then **i** to import all files of your Downloads folder. The list
+shows what became of each file.
+
+**Command:**
 
 ```console
 $ stockstar import
@@ -139,6 +170,13 @@ Everything a rating needs is stored. Run: stockstar rate SAFFRONIND
 
 ## 6. See the rating
 
+**Dashboard:** the watchlist shows the stars, and Enter opens the company with everything that
+they are made of.
+
+![The rating of a company in the dashboard](images/dashboard-overview.png)
+
+**Command:**
+
 ```console
 $ stockstar rate SAFFRONIND
 ```
@@ -152,6 +190,10 @@ measure, the checks that the data passed, and all values with their files.
 `stockstar rate` without a name lists all companies that you have stored.
 
 ## 7. Write a report
+
+**Dashboard:** open the company and press **e**.
+
+**Command:**
 
 ```console
 $ stockstar export SAFFRONIND
@@ -171,8 +213,8 @@ files for other programs. This also works without results; the report then has t
 
 ## 8. Companies in the United States
 
-These are easier, because their results come by themselves. Write `US:` in front of the
-symbol:
+These are easier, because their results come by themselves. In the dashboard press **a** and
+type the name or the symbol. In commands, write `US:` in front of the symbol:
 
 ```console
 $ stockstar search apple
@@ -187,6 +229,11 @@ Companies in the United States have no stars yet.
 ![Closing prices of NSE and BSE, a share only on BSE, and a company in the United States](images/bse-and-us.png)
 
 ## 9. Every day
+
+**Dashboard:** open it. It fetches what is missing by itself, and marks a company `STALE` when a
+new quarter is due. Press **4** on that company to see which file to download.
+
+**Command:**
 
 ```console
 $ stockstar fetch
@@ -205,10 +252,10 @@ download.
 | `no share has the symbol or ISIN …` | Look for the symbol with `stockstar search NAME` |
 | `no results are stored for …` | Do [step 5](#5-add-its-results) |
 | `no rating` in the list | Run `stockstar rate SYMBOL`. It names the figure that is missing |
-| `STALE` next to the stars | New results or prices are due. Run `stockstar fetch` and `stockstar results SYMBOL` |
+| `STALE` next to the stars | New results or prices are due. In the dashboard press `r`, then open the company and press `4`. With commands: `stockstar fetch` and `stockstar results SYMBOL` |
 | `the source is busy and gave no prices before …` | What came is stored. Run the same `fetch` later, and it goes on from there |
 | Boxes in place of the stars or the logo | Use a newer terminal, on Windows [Windows Terminal](https://aka.ms/terminal) |
 
 If a number looks wrong, see [how to report it](../CONTRIBUTING.md#report-a-wrong-number).
 
-**Next:** [all commands](commands.md) · [analysing a company](analysis.md)
+**Next:** [the dashboard](dashboard.md) · [all commands](commands.md) · [analysing a company](analysis.md)

@@ -6,6 +6,7 @@ mod listings;
 mod migrate;
 mod prices;
 mod read;
+mod watchlist;
 mod write;
 
 use std::{path::Path, time::Duration};

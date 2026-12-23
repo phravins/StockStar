@@ -129,6 +129,17 @@ pub fn resolve(store: &Store, name: &str) -> Result<Listing> {
     )
 }
 
+/// Puts the companies that were asked for on the watchlist, if they are stored
+/// now.
+pub fn watch(store: &mut Store, names: &[String]) -> Result<()> {
+    for name in names {
+        if let Ok(share) = resolve(store, name) {
+            store.watch(&share.id)?;
+        }
+    }
+    Ok(())
+}
+
 /// The entry of a stored company, which may have left the list.
 pub fn listing_of(store: &Store, company: &CompanySummary) -> Result<Listing> {
     let id = &company.share;
