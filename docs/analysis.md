@@ -26,7 +26,7 @@ trade: a P/E that is normal for a software company is high for a steel maker.
 ## Reading the rating
 
 The stars are the weighted average of four parts, rounded. The number next to them, such as
-`3.82 of 5`, is the average before rounding. So look at it as well: 3.49 and 3.51 are almost the
+`3.70 of 5`, is the average before rounding. So look at it as well: 3.49 and 3.51 are almost the
 same company, but have 3 and 4 stars.
 
 | Part | Weight | It asks |
@@ -41,8 +41,9 @@ and 1 for valuation is a good company at a high price.
 
 ### The measures
 
-Each measure earns 1 to 5 points on fixed steps, and a part is the average of its measures.
-Below the value for 2 points there is 1 point.
+Each measure earns 1 to 5 points on fixed steps, and a part is the average of its measures. The
+tables show the value that is needed for 2, 3, 4 and 5 points. Anything worse than the value
+for 2 points earns 1 point.
 
 **Performance**, for all companies:
 
