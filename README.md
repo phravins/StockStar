@@ -252,14 +252,14 @@ never converted, so Toyota's results are in yen.
 
 **Prices** come from [post-no-preference/stocks](https://www.dolthub.com/repositories/post-no-preference/stocks),
 an open database on DoltHub. StockStar holds back impossible prices and adjusts for the
-splits that the database lists. Symbols are given to other companies again: until January
-2022 `META` was a small fund. So prices from before a pause of more than 30 days are held
-back too. There is no second open source to compare the prices with, so they are less
-certain than those in India.
+splits that the database lists, but not for spin-offs, like the one of GE in April 2024.
+Symbols are given to other companies again: until January 2022 `META` was a small fund. So
+prices from before a pause of more than 30 days are held back too. There is no second open
+source to compare the prices with, so they are less certain than those in India.
 
-The database is slow: five years of prices take a few minutes, and longer when it is busy.
-They are stored in steps, the newest first. If some days do not come, StockStar says so
-and goes on from there the next time you run `fetch`.
+The database is slow: five years of prices of up to ten shares take about five minutes, and
+longer when it is busy. They are stored in steps, the newest first. If some days do not
+come, StockStar says so and goes on from there the next time you run `fetch`.
 
 Companies in the United States are not rated yet, because the steps of the rating were
 chosen for India. World indices are left out, because the open values differ from the
