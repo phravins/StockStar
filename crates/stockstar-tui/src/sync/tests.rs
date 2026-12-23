@@ -437,6 +437,50 @@ async fn prices_on_a_wrong_scale_are_held_back_until_they_are_right() {
     assert_eq!(history.held, []);
 }
 
+/// As for many companies that were listed from 2020 on.
+#[tokio::test]
+async fn prices_from_before_the_listing_are_held_back() {
+    let mut desk = Desk::new(&[("2025-03-03", "66"), ("2025-03-04", "65")]).await;
+    desk.trade(&THREE_DAYS);
+    let listed = steady("2025-06-02", 3, "100");
+    desk.bse.lock().unwrap().extend(listed);
+    let (_, text) = desk.fetch(THURSDAY, Some("2025-03-01")).await;
+    assert!(
+        text.contains(
+            "2 days held back, from 2025-03-03: the close of 66 is from before 2025-06-02"
+        ),
+        "{text}"
+    );
+    assert_eq!(desk.history().days, 3);
+}
+
+/// As in 2021 for a real share that trades on NSE only.
+#[tokio::test]
+async fn a_jump_that_is_taken_back_is_held_back() {
+    let mut desk = Desk::new(&[]).await;
+    let mut wrong = steady("2025-05-20", 16, "10");
+    for (_, close) in &mut wrong[4..] {
+        "50".clone_into(close);
+    }
+    desk.market.lock().unwrap().extend(wrong);
+    let (_, text) = desk.fetch(THURSDAY, Some("2025-05-20")).await;
+    assert!(!text.contains("held back"), "{text}");
+    // Nothing is stored any more that says when the price jumped, so the next
+    // run asks for the whole history.
+    desk.trade(&[("2025-06-05", "10")]);
+    desk.asked();
+    let (_, text) = desk.fetch(FRIDAY, None).await;
+    assert_eq!(desk.asked().last().unwrap(), "2025-05-20 to 2025-06-05");
+    assert!(
+        text.contains(
+            "12 days held back, from 2025-05-24: the close of 50 is on a wrong scale: all \
+             prices from 2025-05-24 to 2025-06-04 are 5 times too high"
+        ),
+        "{text}"
+    );
+    assert_eq!(desk.history().days, 5);
+}
+
 #[tokio::test]
 async fn a_price_far_from_bse_is_kept_and_named() {
     let mut desk = Desk::new(&THREE_DAYS).await;

@@ -13,6 +13,7 @@ mod number;
 mod period;
 mod price;
 pub mod rating;
+mod scale;
 mod text;
 
 pub use compare::{Comparison, Disputed, compare};
@@ -27,4 +28,5 @@ pub use metric::{Metric, MetricKind};
 pub use number::group_indian;
 pub use period::{Period, PeriodError, PeriodLength};
 pub use price::{DailyBar, HeldBar, PriceFetch};
+pub use scale::{before_listing, has_jump, out_of_place};
 pub use text::clean_text;

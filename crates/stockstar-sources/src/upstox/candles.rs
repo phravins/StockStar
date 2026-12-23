@@ -47,20 +47,25 @@ impl Candles<'_> {
         days.sort_by_key(|bar| bar.day);
         // Most shares have 31 December 2015 twice, with the same prices.
         days.dedup();
-        if let Some(pair) = days.windows(2).find(|pair| pair[0].day == pair[1].day) {
-            return Err(bad(format!("{} has two different prices", pair[0].day)));
-        }
+        let twice = days.windows(2).filter(|pair| pair[0].day == pair[1].day);
+        let twice: BTreeSet<Date> = twice.map(|pair| pair[0].day).collect();
+        days.dedup_by_key(|bar| bar.day);
         if let Some(bar) = days.iter().find(|bar| bar.day < first || bar.day > last) {
             return Err(bad(format!("{} is outside {first} to {last}", bar.day)));
         }
         let mut bars = Vec::with_capacity(days.len());
         let mut held = Vec::new();
         for bar in days {
-            // Real: a volume of more than two thousand million that ran over.
-            let overflown = overflown
-                .contains(&bar.day)
-                .then_some("the volume is negative");
-            match overflown.or(bar.problem()) {
+            let problem = if twice.contains(&bar.day) {
+                // Real: prices of something else among those of the share.
+                Some("there are two different prices for this day")
+            } else if overflown.contains(&bar.day) {
+                // Real: a volume of more than two thousand million that ran over.
+                Some("the volume is negative")
+            } else {
+                bar.problem()
+            };
+            match problem {
                 None => bars.push(bar),
                 Some(reason) => held.push(HeldBar {
                     day: bar.day,
@@ -166,12 +171,28 @@ mod tests {
         assert_eq!(held[0].day.to_string(), "2025-04-02");
     }
 
+    /// Real: one share had the prices of something else on some of its days.
+    #[test]
+    fn a_day_with_two_prices_is_held() {
+        let (bars, held) = read(
+            r#"["2025-04-02T09:15:00+05:30",10,12,9,10,5,0],
+               ["2025-04-02T00:00:00+05:30",10,12,9,11,5,0],
+               ["2025-04-01T00:00:00+05:30",10,12,9,11,5,0]"#,
+        )
+        .unwrap();
+        assert_eq!((bars.len(), held.len()), (1, 1));
+        assert_eq!(held[0].day.to_string(), "2025-04-02");
+        assert_eq!(
+            held[0].reason,
+            "there are two different prices for this day"
+        );
+    }
+
     #[test]
     fn odd_responses_are_refused() {
         let good = |day: &str| format!(r#"["{day}T00:00:00+05:30",10,12,9,11,5,0]"#);
         let cases = [
             good("2025-05-01"),
-            good("2025-04-02") + r#",["2025-04-02T09:15:00+05:30",10,12,9,10,5,0]"#,
             r#"["2025-04-01T25:15:00+05:30",10,12,9,11,5,0]"#.to_owned(),
             r#"["2025-04-01+05:30",10,12,9,11,5,0]"#.to_owned(),
             r#"["2025-04-01T00:00:00+00:00",10,12,9,11,5,0]"#.to_owned(),

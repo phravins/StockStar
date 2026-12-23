@@ -108,12 +108,7 @@ fn summary(
             Verdict::NotRated { reasons } => {
                 sheet.write_with_format(line, 1, "No rating", &value)?;
                 for reason in reasons {
-                    sheet.write_with_format(
-                        line,
-                        2,
-                        reason,
-                        &aligned(Format::new(), Align::Left),
-                    )?;
+                    sheet.write_with_format(line, 2, reason, &after_a_number(Format::new()))?;
                     line += 1;
                 }
             }
@@ -124,7 +119,7 @@ fn summary(
         let unit = if number.rupees { " (₹)" } else { "" };
         sheet.write_with_format(line, 0, number.label + unit, &label)?;
         write(sheet, line, 1, &number.value, &bold)?;
-        sheet.write_with_format(line, 2, number.note, &aligned(label.clone(), Align::Left))?;
+        sheet.write_with_format(line, 2, number.note, &after_a_number(label.clone()))?;
         line += 1;
     }
     line += 1;
@@ -190,7 +185,8 @@ fn write_tables(sheet: &mut Worksheet, tables: &[Table]) -> Result<(), XlsxError
         line += FIRST_ROW;
         let head = line;
         for (index, column) in table.columns.iter().enumerate() {
-            let format = aligned(bold.clone(), column.align).set_border_bottom(FormatBorder::Thin);
+            let format =
+                aligned(bold.clone(), column.align, index).set_border_bottom(FormatBorder::Thin);
             sheet.write_with_format(line, index as u16, &column.title, &format)?;
             let texts = table
                 .rows
@@ -211,7 +207,8 @@ fn write_tables(sheet: &mut Worksheet, tables: &[Table]) -> Result<(), XlsxError
         for row in &table.rows {
             line += 1;
             for (index, (cell, column)) in row.cells.iter().zip(&table.columns).enumerate() {
-                let mut format = aligned(Format::new(), column.align).set_align(FormatAlign::Top);
+                let mut format =
+                    aligned(Format::new(), column.align, index).set_align(FormatAlign::Top);
                 if row.strong {
                     format = format.set_bold();
                 }
@@ -272,12 +269,18 @@ fn write(
     Ok(())
 }
 
-/// Text gets a little space on its left, as it may follow a number.
-fn aligned(format: Format, align: Align) -> Format {
+fn aligned(format: Format, align: Align, column: usize) -> Format {
     match align {
-        Align::Left => format.set_align(FormatAlign::Left).set_indent(1),
         Align::Right => format.set_align(FormatAlign::Right),
+        Align::Left if column > 0 => after_a_number(format),
+        Align::Left => format.set_align(FormatAlign::Left),
     }
+}
+
+/// Text with a little space on its left, so that it does not touch the number
+/// before it.
+fn after_a_number(format: Format) -> Format {
+    format.set_align(FormatAlign::Left).set_indent(1)
 }
 
 fn grey() -> Format {

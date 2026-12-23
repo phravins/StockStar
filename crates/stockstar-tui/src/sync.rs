@@ -14,7 +14,10 @@ use std::{
 
 use anyhow::Result;
 use jiff::{Timestamp, ToSpan, civil::Date};
-use stockstar_core::{DailyBar, HeldBar, Listing, PriceFetch, compare, to_india_time};
+use stockstar_core::{
+    DailyBar, HeldBar, Listing, PriceFetch, before_listing, compare, has_jump, out_of_place,
+    to_india_time,
+};
 use stockstar_sources::upstox::{Exchange, Upstox, UpstoxError};
 use stockstar_store::{PriceHistory, PriceUpdate, Store};
 use thiserror::Error;
@@ -365,8 +368,10 @@ async fn collect(
     };
     let changed = !job.stored.iter().all(same);
     let rescaled = job.stored.iter().any(rescaled);
+    // What a jump means shows only next to the rest of the history.
+    let jumped = pages.iter().any(|pages| has_jump(&days_of(pages)));
     let (first, last) = job.whole;
-    if changed && ranges != [job.whole] {
+    if (changed || jumped) && ranges != [job.whole] {
         ranges = vec![job.whole];
         pages = vec![
             upstox
@@ -386,6 +391,8 @@ async fn collect(
     for (range, pages) in ranges.iter().zip(&mut pages) {
         hold_closed_days(pages, market);
         if !job.share.on_bse {
+            let odd = out_of_place(&days_of(pages));
+            hold(pages, odd);
             continue;
         }
         let other = match upstox
@@ -393,20 +400,24 @@ async fn collect(
             .await
         {
             // Listed there only for a part of the time, or under another ISIN.
-            Err(UpstoxError::UnknownShare) => continue,
+            Err(UpstoxError::UnknownShare) => Vec::new(),
             other => other?,
         };
-        let bars = |pages: &[PriceFetch]| -> Vec<DailyBar> {
-            pages
-                .iter()
-                .flat_map(|fetch| &fetch.bars)
-                .cloned()
-                .collect()
-        };
-        let comparison = compare(&bars(pages), &bars(&other));
+        let other = days_of(&other);
+        // Only a whole history shows when the share started.
+        if *range == job.whole {
+            let older = before_listing(&days_of(pages), &other);
+            hold(pages, older);
+        }
+        let mut comparison = compare(&days_of(pages), &other);
+        hold(pages, comparison.wrong);
+        let rest = out_of_place(&days_of(pages));
+        let gone: BTreeSet<Date> = rest.iter().map(|held| held.day).collect();
+        comparison.days.retain(|day| !gone.contains(day));
+        comparison.disputed.retain(|two| !gone.contains(&two.day));
         compared.extend(comparison.days);
         disputed.extend(comparison.disputed);
-        hold(pages, comparison.wrong);
+        hold(pages, rest);
     }
     Ok(Collected {
         update: PriceUpdate {
@@ -420,6 +431,11 @@ async fn collect(
         },
         changed,
     })
+}
+
+fn days_of(pages: &[PriceFetch]) -> Vec<DailyBar> {
+    let bars = pages.iter().flat_map(|fetch| &fetch.bars);
+    bars.cloned().collect()
 }
 
 /// Holds back prices for days on which there was no trading. Days after the

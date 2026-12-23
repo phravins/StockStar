@@ -26,7 +26,7 @@ use stockstar_store::Store;
 
 /// Rates listed companies using only data whose source can be traced.
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "stockstar", version)]
 struct Cli {
     /// The database file [default: stockstar.db in your data folder]
     #[arg(long, global = true, env = "STOCKSTAR_DB", value_name = "FILE")]
@@ -38,49 +38,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Say which results a rating of a company still needs, and where to get them
-    Results {
-        /// Symbol or ISIN
-        company: String,
-        /// Open the company's page on NSE in the browser
-        #[arg(long)]
-        open: bool,
-    },
-    /// Import financial results (XBRL files) that you downloaded from NSE
-    Import(ImportArgs),
-    /// Show what a results file contains, without storing anything
-    Inspect {
-        file: PathBuf,
-        /// The layout, if it is detected wrongly: ind-as, nbfc, banking or non-ind-as
-        #[arg(long)]
-        form: Option<ResultsForm>,
-        /// List every tag and value in the file, also when it cannot be imported
-        #[arg(long, conflicts_with = "form")]
-        raw: bool,
-    },
     /// Find a share on NSE by its symbol, name or ISIN
     Search {
         /// One or more words, for example: tata steel
         #[arg(required = true)]
         text: Vec<String>,
-    },
-    /// List the stored companies
-    Companies,
-    /// Show a company's figures and where each one came from
-    Show {
-        /// ISIN or symbol
-        company: String,
-        /// standalone or consolidated [default: consolidated, if stored]
-        #[arg(long)]
-        basis: Option<Basis>,
-        /// Use only filings made on or before this date
-        #[arg(long, value_name = "YYYY-MM-DD", value_parser = date)]
-        as_of: Option<Date>,
-    },
-    /// List a company's filings, their versions and any figures held back
-    Filings {
-        /// ISIN or symbol
-        company: String,
     },
     /// Fetch the daily prices that are missing, and check them
     Fetch {
@@ -101,6 +63,16 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         days: u32,
     },
+    /// Say which results a rating of a company still needs, and where to get them
+    Results {
+        /// Symbol or ISIN
+        company: String,
+        /// Open the company's page on NSE in the browser
+        #[arg(long)]
+        open: bool,
+    },
+    /// Import financial results (XBRL files) that you downloaded from NSE
+    Import(ImportArgs),
     /// Rate companies from 1 to 5 stars, or say what is missing
     Rate {
         /// ISIN or symbol, for the full account [default: a list of all companies]
@@ -111,6 +83,34 @@ enum Command {
     },
     /// Write a company's data as PDF, Excel and CSV files
     Export(ExportArgs),
+    /// Show a company's figures and where each one came from
+    Show {
+        /// ISIN or symbol
+        company: String,
+        /// standalone or consolidated [default: consolidated, if stored]
+        #[arg(long)]
+        basis: Option<Basis>,
+        /// Use only filings made on or before this date
+        #[arg(long, value_name = "YYYY-MM-DD", value_parser = date)]
+        as_of: Option<Date>,
+    },
+    /// List a company's filings, their versions and any figures held back
+    Filings {
+        /// ISIN or symbol
+        company: String,
+    },
+    /// List the stored companies
+    Companies,
+    /// Show what a results file contains, without storing anything
+    Inspect {
+        file: PathBuf,
+        /// The layout, if it is detected wrongly: ind-as, nbfc, banking or non-ind-as
+        #[arg(long)]
+        form: Option<ResultsForm>,
+        /// List every tag and value in the file, also when it cannot be imported
+        #[arg(long, conflicts_with = "form")]
+        raw: bool,
+    },
     /// Compare stored figures with published ones that you typed into TOML files
     Verify {
         #[arg(required = true)]
