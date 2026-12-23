@@ -14,9 +14,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: release
-
 jobs:
   version:
     runs-on: ubuntu-latest
@@ -59,8 +56,13 @@ jobs:
     needs: [version, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Only this step takes turns, so that a run that waits for a Mac does not
+    # hold up the next version.
+    concurrency: release
     permissions:
       contents: write
+    outputs:
+      done: ${{ steps.publish.outputs.done }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,16 +87,24 @@ jobs:
           printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
           packaging/apt.sh dist "https://github.com/$GITHUB_REPOSITORY/releases/latest/download"
           rm -rf "$GNUPGHOME"
-      - env:
+      - name: Publish
+        id: publish
+        env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
         run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::notice::Another run has published $TAG in the meantime."
+            exit 0
+          fi
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "StockStar $TAG" \
             --notes "Ready-made programs for Windows, Linux and macOS. docs/install.md says how to install them."
+          echo "done=true" >> "$GITHUB_OUTPUT"
 
   publish-mac:
     needs: [version, publish, build-mac]
+    if: needs.publish.outputs.done == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
