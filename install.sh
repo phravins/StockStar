@@ -65,7 +65,7 @@ main() {
     case "$(uname -m)" in
         x86_64 | amd64) processor=x86_64 ;;
         arm64 | aarch64) processor=aarch64 ;;
-        *) fail "there is no ready-made program for $(uname -m); see the README to build it" ;;
+        *) fail "there is no ready-made program for $(uname -m); see docs/install.md to build it" ;;
     esac
     # A terminal under Rosetta says x86_64 on a Mac with an Apple chip.
     if [ "$system" = macos ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then

@@ -1,0 +1,206 @@
+# Terminal tutorial
+
+This tutorial takes you from the first start to a rated company with a PDF report. It takes
+about ten minutes. You need no experience with terminals.
+
+The company here, Saffron Industries, is made up. Use a real one in its place, such as
+`TATASTEEL`, and your terminal shows the real numbers.
+
+**Contents:**
+[1 Open a terminal](#1-open-a-terminal) ·
+[2 Start StockStar](#2-start-stockstar) ·
+[3 Find a company](#3-find-a-company) ·
+[4 Get its prices](#4-get-its-prices) ·
+[5 Add its results](#5-add-its-results) ·
+[6 See the rating](#6-see-the-rating) ·
+[7 Write a report](#7-write-a-report) ·
+[8 Companies in the United States](#8-companies-in-the-united-states) ·
+[9 Every day](#9-every-day) ·
+[If something goes wrong](#if-something-goes-wrong)
+
+## 1. Open a terminal
+
+| System | How |
+| --- | --- |
+| Windows | Press the Windows key, type `Terminal` or `PowerShell`, press Enter |
+| macOS | Press Cmd+Space, type `Terminal`, press Enter |
+| Ubuntu | Press Ctrl+Alt+T |
+
+You type a command, press Enter, and read the answer below it. In this tutorial a command
+starts with `$`. Do not type the `$` itself.
+
+Three keys help everywhere: **↑** brings back the last command, **Tab** completes the name of
+a file, and **Ctrl+C** stops a running command. Stopping StockStar loses nothing that it has
+already stored.
+
+If StockStar is not on your computer yet, [install it](install.md) first.
+
+## 2. Start StockStar
+
+```console
+$ stockstar
+```
+
+![The start screen with the logo and all commands](images/start.png)
+
+This lists all commands. Every command also explains itself, for example with
+`stockstar help fetch`.
+
+## 3. Find a company
+
+Type a part of its name:
+
+```console
+$ stockstar search saffron
+Symbol        ID            Traded on       Name
+SAFFRONIND    INE034Q01017  NSE and BSE     SAFFRON INDUSTRIES LIMITED
+SAFFRONTEX    INE034W01015  NSE and BSE     SAFFRON TEXTILES LIMITED
+```
+
+The first column is the **symbol**. You use it in all other commands. Capital letters do not
+matter.
+
+## 4. Get its prices
+
+```console
+$ stockstar fetch SAFFRONIND
+SAFFRONIND: 2478 days stored, the last is 2026-12-22; up to date to 2026-12-22, 2478 compared with BSE
+```
+
+The first time, StockStar gets ten years of prices. Look at the last few days:
+
+```console
+$ stockstar prices SAFFRONIND --days 3
+SAFFRON INDUSTRIES LIMITED (SAFFRONIND, INE034Q01017)
+2478 days of prices in INR, asked for from 2016-12-23 to 2026-12-22
+2478 compared with BSE; the market was open on 0 more days without a price here
+
+Day                 Open        High         Low       Close  Close on BSE          Volume  Source
+2026-12-18      1,489.10    1,490.40    1,459.00    1,463.80      1,465.25       13,19,086  Upstox, fetched 2026-12-23
+2026-12-21      1,462.45    1,481.20    1,461.75    1,473.45      1,473.70       22,36,389  Upstox, fetched 2026-12-23
+2026-12-22      1,470.95    1,489.55    1,463.35    1,486.00      1,486.60       19,73,304  Upstox, fetched 2026-12-23
+```
+
+`Close` is the price on NSE at the end of the day, and `Close on BSE` the one on the other
+exchange. They should be close to each other.
+
+## 5. Add its results
+
+A rating needs the results of the company: revenue, profit, debt and so on. In India the exact
+figures are in files that the company sends to the exchange. The exchanges do not let programs
+collect them, so you download them yourself. StockStar tells you which ones it needs:
+
+```console
+$ stockstar results SAFFRONIND --open
+SAFFRON INDUSTRIES LIMITED (SAFFRONIND, INE034Q01017)
+
+  MISSING  quarter to 30 September 2026
+  MISSING  quarter to 31 March 2026
+  MISSING  quarter to 31 March 2025
+  MISSING  quarter to 31 March 2024
+```
+
+`--open` also opens the right page of the exchange in your browser. There:
+
+1. Find the row of each quarter in the list. Take the **consolidated** row, or the standalone
+   one if there is no other.
+2. Download its **XBRL** file. Do this for every quarter in the list.
+3. Leave the files in your Downloads folder and **keep their names**, because the names hold
+   the filing date.
+
+Then let StockStar read them:
+
+```console
+$ stockstar import
+```
+
+It goes through your Downloads folder, takes the results files and leaves everything else
+alone. Check that nothing is missing:
+
+```console
+$ stockstar results SAFFRONIND
+SAFFRON INDUSTRIES LIMITED (SAFFRONIND, INE034Q01017)
+
+  stored   quarter to 30 September 2026, Consolidated, filed 2026-10-24
+  stored   quarter to 31 March 2026, Consolidated, filed 2026-05-12
+  stored   quarter to 31 March 2025, Consolidated, filed 2025-05-12
+  stored   quarter to 31 March 2024, Consolidated, filed 2024-05-12
+
+Everything a rating needs is stored. Run: stockstar rate SAFFRONIND
+```
+
+## 6. See the rating
+
+```console
+$ stockstar rate SAFFRONIND
+```
+
+![Everything behind the rating of one company](images/rating.png)
+
+The top line has the stars. Below it are the four parts of the rating with the points of each
+measure, the checks that the data passed, and all values with their files.
+[Analysing a company](analysis.md) explains how to read them.
+
+`stockstar rate` without a name lists all companies that you have stored.
+
+## 7. Write a report
+
+```console
+$ stockstar export SAFFRONIND
+SAFFRONIND: 2478 days stored, the last is 2026-12-22; up to date to 2026-12-22, 2478 compared with BSE
+Saffron Industries Limited (SAFFRONIND, INE034Q01017)
+  /home/you/Downloads/SAFFRONIND-2026-12-23.pdf
+  /home/you/Downloads/SAFFRONIND-2026-12-23.xlsx
+  /home/you/Downloads/SAFFRONIND-2026-12-23-prices.csv
+  /home/you/Downloads/SAFFRONIND-2026-12-23-results.csv
+  /home/you/Downloads/SAFFRONIND-2026-12-23-rating.csv
+```
+
+The files are in your Downloads folder: a PDF to read, an Excel file to work with, and CSV
+files for other programs. This also works without results; the report then has the prices only.
+
+![The summary and the prices in the Excel file](images/excel.png)
+
+## 8. Companies in the United States
+
+These are easier, because their results come by themselves. Write `US:` in front of the
+symbol:
+
+```console
+$ stockstar search apple
+$ stockstar fetch US:AAPL
+$ stockstar export US:AAPL
+```
+
+The open source for these prices is slow. The first time takes about five minutes, for one
+share or for ten, so name several at once: `stockstar fetch US:AAPL US:MSFT US:NVDA`.
+Companies in the United States have no stars yet.
+
+![Closing prices of NSE and BSE, a share only on BSE, and a company in the United States](images/bse-and-us.png)
+
+## 9. Every day
+
+```console
+$ stockstar fetch
+$ stockstar rate
+```
+
+`fetch` without a name updates every company that you have stored. It asks only for the days
+that are missing. After a new quarter, `stockstar results SYMBOL` names the new file to
+download.
+
+## If something goes wrong
+
+| What you see | What to do |
+| --- | --- |
+| The terminal does not find `stockstar` | Close the terminal and open a new one. If that does not help, [install it](install.md) again |
+| `no share has the symbol or ISIN …` | Look for the symbol with `stockstar search NAME` |
+| `no results are stored for …` | Do [step 5](#5-add-its-results) |
+| `no rating` in the list | Run `stockstar rate SYMBOL`. It names the figure that is missing |
+| `STALE` next to the stars | New results or prices are due. Run `stockstar fetch` and `stockstar results SYMBOL` |
+| `the source is busy and gave no prices before …` | What came is stored. Run the same `fetch` later, and it goes on from there |
+| Boxes in place of the stars or the logo | Use a newer terminal, on Windows [Windows Terminal](https://aka.ms/terminal) |
+
+If a number looks wrong, see [how to report it](../CONTRIBUTING.md#report-a-wrong-number).
+
+**Next:** [all commands](commands.md) · [analysing a company](analysis.md)

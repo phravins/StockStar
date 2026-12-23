@@ -16,11 +16,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { name: macos-aarch64, os: macos-latest, target: aarch64-apple-darwin }
-          - { name: macos-x86_64, os: macos-latest, target: x86_64-apple-darwin }
-          - { name: windows-x86_64, os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { name: linux-x86_64, os: ubuntu-latest, targets: x86_64-unknown-linux-musl, deb: amd64 }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-musl, deb: arm64 }
+          # One job for both, as GitHub has few Macs.
+          - { name: macos, os: macos-latest, targets: aarch64-apple-darwin x86_64-apple-darwin }
+          - { name: windows-x86_64, os: windows-latest, targets: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -35,25 +35,40 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - run: rustup toolchain install stable --profile minimal
       - run: rustup default stable
+      - run: rustup target add ${{ matrix.targets }}
       # Linked with musl, one program runs on every Linux distribution.
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --yes musl-tools
-      - run: cargo build --release --locked --package stockstar-tui --target ${{ matrix.target }}
+      - name: Build
+        run: |
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --locked --package stockstar-tui --target "$target"
+          done
       - name: Pack
         run: |
           mkdir -p pack dist
-          cp README.md pack/
-          python3 scripts/licenses.py > pack/LICENSES.txt || python scripts/licenses.py > pack/LICENSES.txt
-          release=target/${{ matrix.target }}/release
-          if [ "$RUNNER_OS" = Windows ]; then
-            cp "$release/stockstar.exe" pack/
-            (cd pack && 7z a -tzip ../dist/stockstar-${{ matrix.name }}.zip .)
-          else
-            cp "$release/stockstar" pack/
-            tar -czf dist/stockstar-${{ matrix.name }}.tar.gz -C pack .
-          fi
+          cp README.md LICENSE pack/
+          licenses=pack/THIRD_PARTY_LICENSES.txt
+          python3 scripts/licenses.py > "$licenses" || python scripts/licenses.py > "$licenses"
+          for target in ${{ matrix.targets }}; do
+            release="target/$target/release"
+            case "$target" in
+              *-windows-*)
+                cp "$release/stockstar.exe" pack/
+                (cd pack && 7z a -tzip "../dist/stockstar-windows-${target%%-*}.zip" .)
+                ;;
+              *)
+                cp "$release/stockstar" pack/
+                case "$target" in *-apple-*) system=macos ;; *) system=linux ;; esac
+                tar -czf "dist/stockstar-$system-${target%%-*}.tar.gz" -C pack .
+                ;;
+            esac
+          done
+      - name: Make the package for Debian and Ubuntu
+        if: matrix.deb
+        run: packaging/deb.sh "target/${{ matrix.targets }}/release/stockstar" ${{ matrix.deb }} pack/THIRD_PARTY_LICENSES.txt dist
       - uses: actions/upload-artifact@v4
         with:
           name: stockstar-${{ matrix.name }}
@@ -69,11 +84,35 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - run: cd dist && sha256sum stockstar-* | tee SHA256SUMS
+      - run: cd dist && sha256sum stockstar-* stockstar_* | tee SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: release
           path: dist/*
+
+  apt:
+    needs: checksums
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:12", os: ubuntu-latest }
+          - { image: "debian:13", os: ubuntu-latest }
+          - { image: "ubuntu:22.04", os: ubuntu-latest }
+          - { image: "ubuntu:24.04", os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - run: apt-get update && apt-get install --yes apt-utils gnupg python3
+      - run: packaging/test-apt.sh dist
 
   install:
     needs: checksums
