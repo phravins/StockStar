@@ -226,7 +226,11 @@ fn the_help_starts_with_the_logo() {
     let (ok, alone) = desk.run(&[], None);
     assert!(ok, "{alone}");
     assert_eq!(alone, help);
-    assert!(help.starts_with("\n  ▄█▀▀▀"), "{help}");
+    let logo: Vec<&str> = help.lines().skip(1).take(7).collect();
+    assert!(logo[1].starts_with("   ▄█████▄     ██"), "{help}");
+    assert!(logo[6].ends_with("▄██▀▀   ▀▀██▄"), "{help}");
+    // It fits into a window of the usual width.
+    assert!(logo.iter().all(|line| line.chars().count() < 80), "{help}");
     assert!(help.contains("\nStock⭐ "), "{help}");
     // No colours, as this is not a terminal.
     assert!(!help.contains('\u{1b}'), "{help}");
