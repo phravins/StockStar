@@ -226,7 +226,7 @@ fn the_help_starts_with_the_logo() {
     let (ok, alone) = desk.run(&[], None);
     assert!(ok, "{alone}");
     assert_eq!(alone, help);
-    assert!(help.starts_with("  ▄█▀▀▀"), "{help}");
+    assert!(help.starts_with("\n  ▄█▀▀▀"), "{help}");
     assert!(help.contains("\nStock⭐ "), "{help}");
     // No colours, as this is not a terminal.
     assert!(!help.contains('\u{1b}'), "{help}");

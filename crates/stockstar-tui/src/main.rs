@@ -28,6 +28,8 @@ use stockstar_store::Store;
 #[derive(Parser)]
 #[command(
     name = "stockstar",
+    // Otherwise it is the name of the file, on Windows with .exe at its end.
+    bin_name = "stockstar",
     version,
     about = logo::ABOUT,
     before_help = logo::LOGO,
@@ -284,4 +286,29 @@ fn open_store(path: Option<PathBuf>) -> Result<Store> {
         }
     };
     Store::open(&path).with_context(|| format!("cannot open {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_guide_has_every_command_and_option() {
+        let guide = include_str!("../../../docs/commands.md");
+        let program = Cli::command();
+        for command in program.get_subcommands() {
+            let name = command.get_name();
+            let start = format!("\n## {name}\n");
+            let (_, section) = guide
+                .split_once(&start)
+                .unwrap_or_else(|| panic!("docs/commands.md has no part about `{name}`"));
+            let section = section.split("\n## ").next().unwrap_or(section);
+            for option in command.get_arguments().filter_map(|arg| arg.get_long()) {
+                assert!(
+                    section.contains(&format!("`--{option}")),
+                    "docs/commands.md does not explain `{name} --{option}`"
+                );
+            }
+        }
+    }
 }

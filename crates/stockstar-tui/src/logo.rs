@@ -4,6 +4,8 @@
 //! terminal, or when `NO_COLOR` is set.
 
 pub const LOGO: &str = concat!(
+    // The help drops empty lines at its start, but not one with a colour code.
+    "\u{1b}[0m\n",
     "  \u{1b}[1m▄█▀▀▀  ██               ██    \u{1b}[0m  \u{1b}[93m    ▄█▄\u{1b}[0m\n",
     "  \u{1b}[1m▀█▄▄  ▀██▀ ▄█▀▀█▄ ▄█▀▀▀ ██ ▄█▀\u{1b}[0m  \u{1b}[93m▀█████████▀\u{1b}[0m\n",
     "  \u{1b}[1m   ██  ██  ██  ██ ██    ██▀█▄ \u{1b}[0m  \u{1b}[93m  ███████\u{1b}[0m\n",
