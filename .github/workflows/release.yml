@@ -49,14 +49,33 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: release
           path: dist
+      # Without the key the release still has the packages, but apt cannot find
+      # them by name. docs/development.md says how to add it.
+      - name: Make a source for apt
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          if [ -z "$APT_SIGNING_KEY" ]; then
+            echo "::notice::There is no secret APT_SIGNING_KEY, so this release is no source for apt."
+            exit 0
+          fi
+          sudo apt-get update && sudo apt-get install --yes apt-utils
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
+          packaging/apt.sh dist "https://github.com/$GITHUB_REPOSITORY/releases/latest/download"
+          rm -rf "$GNUPGHOME"
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
         run: |
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "StockStar $TAG" \
-            --notes "Ready-made programs for Windows, Linux and macOS. The README says how to install them."
+            --notes "Ready-made programs for Windows, Linux and macOS. docs/install.md says how to install them."
