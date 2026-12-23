@@ -36,6 +36,9 @@ DELETE FROM price_history;
 ALTER TABLE price_bar DROP COLUMN compared;
 ALTER TABLE price_bar ADD COLUMN other_close TEXT;
 
+-- The day from which prices are still wanted, if the source did not give all.
+ALTER TABLE price_history ADD COLUMN wanted_from TEXT;
+
 -- One file from the SEC holds all filings of a company, so a file can now
 -- have many. A table cannot lose a rule, so the filings move to a new one,
 -- and what refers to them waits aside.

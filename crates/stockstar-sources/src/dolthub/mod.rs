@@ -7,4 +7,4 @@
 mod client;
 mod splits;
 
-pub use client::{DoltHub, DoltHubError, MOST_SYMBOLS};
+pub use client::{DoltHub, DoltHubError, Found, MOST_SYMBOLS};

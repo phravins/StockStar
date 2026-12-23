@@ -320,6 +320,7 @@ fn prices(first: &str, last: &str, bars: &[(&str, &str)]) -> PriceUpdate {
     PriceUpdate {
         asked_from: date(first),
         asked_to: date(last),
+        wanted_from: None,
         fetches: vec![PriceFetch {
             source: SourceKind::UpstoxApi,
             first_day: date(first),

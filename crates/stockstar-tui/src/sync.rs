@@ -113,7 +113,10 @@ pub fn plan(store: &Store, share: &Listing, from: Option<Date>, last: Date) -> R
     let history = store.price_history(&share.id)?;
     let market = share.id.market();
     let first = match &history {
-        Some(history) => from.map_or(history.asked_from, |from| from.min(history.asked_from)),
+        Some(history) => {
+            let wanted = history.wanted_from.unwrap_or(history.asked_from);
+            from.map_or(wanted, |from| from.min(wanted))
+        }
         None => from.unwrap_or_else(|| default_start(market, last)),
     };
     let whole = (first, last);
@@ -214,6 +217,8 @@ struct Totals {
     failed: u32,
     held: usize,
     disputed: usize,
+    /// Whether older prices of a share are still missing.
+    partial: bool,
 }
 
 /// Fetches a few shares at a time within the rate limit, and saves each one as
@@ -242,7 +247,7 @@ pub async fn run(
             totals.done, totals.failed, totals.held, totals.disputed
         )?;
     }
-    Ok(if totals.failed == 0 {
+    Ok(if totals.failed == 0 && !totals.partial {
         Outcome::Good
     } else {
         Outcome::Problems
@@ -318,6 +323,7 @@ fn finish(
             totals.done += 1;
             totals.held += collected.held();
             totals.disputed += collected.update.disputed.len();
+            totals.partial |= collected.update.wanted_from.is_some();
             write_result(store, share, &collected, out)?;
         }
         Err(trouble) => {
@@ -336,6 +342,15 @@ fn write_result(
     out: &mut impl Write,
 ) -> Result<()> {
     write_state(store, share, out)?;
+    if collected.update.wanted_from.is_some() {
+        writeln!(
+            out,
+            "  the source is busy and gave no prices before {}; run `stockstar fetch {}` later \
+             to go on from there",
+            collected.update.asked_from,
+            share.id.typed(&share.symbol)
+        )?;
+    }
     if collected.changed {
         writeln!(
             out,
@@ -577,6 +592,7 @@ async fn collect(
         update: PriceUpdate {
             asked_from: first,
             asked_to: last,
+            wanted_from: None,
             fetches: pages.into_iter().flatten().collect(),
             replace,
             rescaled_on: known.rescaled.then_some(last),

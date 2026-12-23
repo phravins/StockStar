@@ -44,7 +44,8 @@ pub(super) async fn run(
     if seconds > 60 {
         writeln!(
             out,
-            "The open source for prices in the United States is slow; this takes about {} minutes",
+            "The open source for prices in the United States is slow; this takes about {} minutes, \
+             or longer when it is busy",
             (seconds + 59) / 60
         )?;
         out.flush()?;
@@ -58,33 +59,53 @@ pub(super) async fn run(
         let ids: Vec<ShareId> = group.iter().map(|job| job.share.id.clone()).collect();
         let mut pages: BTreeMap<ShareId, Vec<Vec<PriceFetch>>> = BTreeMap::new();
         let mut trouble = None;
+        let mut gap = None;
         for (first, last) in &ranges {
             match dolthub.daily_prices(&ids, *first, *last).await {
                 Ok(found) => {
-                    for (share, found) in found {
+                    for (share, found) in found.pages {
                         pages.entry(share).or_default().push(found);
+                    }
+                    if let Some(error) = found.trouble {
+                        gap.get_or_insert((*first, found.since, error));
                     }
                 }
                 Err(error) => trouble = Some(error),
             }
         }
         for mut job in group {
-            let result = match &trouble {
-                Some(error) => Err(error.clone().into()),
-                None => {
-                    let pages = pages.remove(&job.share.id).unwrap_or_default();
-                    if job.ranges != [job.whole] && Known::from(&job, &pages).changed {
-                        job.ranges = vec![job.whole];
-                        waiting.push(job);
-                        continue;
-                    }
-                    judge(&job, pages)
+            let result = if let Some(error) = &trouble {
+                Err(error.clone().into())
+            } else if let Some((_, _, error)) = gap
+                .as_ref()
+                .filter(|(first, since, _)| !joins(&job, *first, *since))
+            {
+                Err(error.clone().into())
+            } else {
+                let pages = pages.remove(&job.share.id).unwrap_or_default();
+                if job.ranges != [job.whole] && Known::from(&job, &pages).changed {
+                    job.ranges = vec![job.whole];
+                    waiting.push(job);
+                    continue;
                 }
+                let wanted_from = gap.as_ref().map(|(first, _, _)| *first);
+                if let Some((_, since, _)) = gap {
+                    job.whole.0 = since;
+                    job.ranges[0].0 = since;
+                }
+                judge(&job, pages, wanted_from)
             };
             finish(store, &job.share, result, totals, out)?;
         }
     }
     Ok(())
+}
+
+/// Whether prices that start on `since`, and not on the `first` day that was
+/// asked for, reach up to the stored ones, so that no days between are missing
+/// and no older ones are lost.
+fn joins(job: &Job, first: Date, since: Date) -> bool {
+    first == job.whole.0 && job.oldest.is_none_or(|oldest| since <= oldest)
 }
 
 fn seconds_for(jobs: &[Job]) -> i32 {
@@ -98,7 +119,11 @@ fn seconds_for(jobs: &[Job]) -> i32 {
         .saturating_mul(SECONDS_PER_QUESTION)
 }
 
-fn judge(job: &Job, mut pages: Vec<Vec<PriceFetch>>) -> Result<Collected, Trouble> {
+fn judge(
+    job: &Job,
+    mut pages: Vec<Vec<PriceFetch>>,
+    wanted_from: Option<Date>,
+) -> Result<Collected, Trouble> {
     let known = Known::from(job, &pages);
     let replace = replaces(job, &job.ranges, &pages)?;
     let (first, last) = job.whole;
@@ -117,6 +142,7 @@ fn judge(job: &Job, mut pages: Vec<Vec<PriceFetch>>) -> Result<Collected, Troubl
         update: PriceUpdate {
             asked_from: first,
             asked_to: asked_to.max(first),
+            wanted_from,
             fetches: pages.into_iter().flatten().collect(),
             replace,
             rescaled_on: known.rescaled.then_some(last),

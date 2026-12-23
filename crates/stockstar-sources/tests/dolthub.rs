@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
+use std::{collections::BTreeSet, sync::Mutex};
+
 use jiff::civil::Date;
 use stockstar_core::{ShareId, SourceKind};
 use stockstar_sources::dolthub::{DoltHub, DoltHubError};
@@ -59,7 +61,9 @@ async fn several_shares_come_in_one_answer() {
     let source = DoltHub::for_tests(&server.address).unwrap();
     let (first, last) = (day("2024-06-01"), day("2025-06-04"));
     let wanted = shares(&["TWO.B", "ONE", "NONE"]);
-    let prices = source.daily_prices(&wanted, first, last).await.unwrap();
+    let found = source.daily_prices(&wanted, first, last).await.unwrap();
+    assert_eq!((found.since, found.trouble), (first, None));
+    let prices = found.pages;
     let closes = |symbol: &str| -> Vec<String> {
         let pages = &prices[&ShareId::us(symbol).unwrap()];
         assert_eq!(
@@ -84,35 +88,106 @@ async fn several_shares_come_in_one_answer() {
     assert_eq!(server.take_requests().len(), 4);
 }
 
+/// Some rows can come with it, but not all of them.
+fn too_slow() -> (u16, Vec<u8>) {
+    let text = r#"{"query_execution_status":"Error","query_execution_message":"query error: context deadline exceeded","rows":[]}"#;
+    (200, text.into())
+}
+
 #[tokio::test]
 async fn a_question_that_takes_too_long_is_cut() {
     let server = FakeServer::start(|path| {
         if path.contains("split") {
             return success(&[]);
         }
-        if path.matches("%272025-").count() > 10 {
-            // Some rows come, but not all of them.
-            let text = r#"{"query_execution_status":"Error","query_execution_message":"query error: context deadline exceeded","rows":[]}"#;
-            return (200, text.into());
+        if path.matches("%272025-").count() > 20 {
+            return too_slow();
         }
-        asked(path, &[("ONE", "2025-06-02", "5"), ("ONE", "2025-07-01", "6")])
+        asked(
+            path,
+            &[("ONE", "2025-06-02", "5"), ("ONE", "2025-09-01", "6")],
+        )
     })
     .await;
     let source = DoltHub::for_tests(&server.address).unwrap();
-    let (first, last) = (day("2025-06-01"), day("2025-07-01"));
+    let (first, last) = (day("2025-06-01"), day("2025-09-01"));
     let one = shares(&["ONE"]);
     let prices = source.daily_prices(&one, first, last).await.unwrap();
-    let pages = &prices[&one[0]];
+    assert_eq!((prices.since, prices.trouble), (first, None));
+    let pages = &prices.pages[&one[0]];
     assert_eq!(pages.len(), 4);
     let days: Vec<Date> = pages
         .iter()
         .flat_map(|page| &page.bars)
         .map(|bar| bar.day)
         .collect();
-    assert_eq!(days, [day("2025-06-02"), day("2025-07-01")]);
+    assert_eq!(days, [day("2025-06-02"), day("2025-09-01")]);
     for pair in pages.windows(2) {
         assert_eq!(pair[0].last_day.tomorrow().unwrap(), pair[1].first_day);
     }
+}
+
+#[tokio::test]
+async fn a_busy_server_is_asked_again() {
+    let server = FakeServer::start(|path| {
+        // The first answer to each question is that it takes too long.
+        static ASKED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        if ASKED.lock().unwrap().insert(path.to_owned()) {
+            return too_slow();
+        }
+        if path.contains("split") {
+            return success(&[]);
+        }
+        asked(path, &[("ONE", "2025-06-02", "5")])
+    })
+    .await;
+    let source = DoltHub::for_tests(&server.address).unwrap();
+    let day = day("2025-06-02");
+    let one = shares(&["ONE"]);
+    let prices = source.daily_prices(&one, day, day).await.unwrap();
+    assert_eq!(prices.trouble, None);
+    assert_eq!(prices.pages[&one[0]][0].bars.len(), 1);
+    assert_eq!(server.take_requests().len(), 4);
+}
+
+#[tokio::test]
+async fn later_days_are_good_when_older_ones_do_not_come() {
+    // Only the days from September to November do not come.
+    let server = FakeServer::start(|path| {
+        if path.contains("split") {
+            return success(&[]);
+        }
+        if ["09", "10", "11"]
+            .iter()
+            .any(|month| path.contains(&format!("%272024-{month}-")))
+        {
+            return too_slow();
+        }
+        asked(
+            path,
+            &[("ONE", "2024-01-02", "4"), ("ONE", "2025-06-02", "5")],
+        )
+    })
+    .await;
+    let source = DoltHub::for_tests(&server.address).unwrap();
+    let (first, last) = (day("2024-01-01"), day("2025-06-30"));
+    let one = shares(&["ONE"]);
+    let prices = source.daily_prices(&one, first, last).await.unwrap();
+    assert_eq!(prices.trouble, Some(DoltHubError::TooSlow));
+    // Nothing from before the gap, as days would be missing without a word.
+    let pages = &prices.pages[&one[0]];
+    assert!(prices.since > day("2024-11-29") && prices.since < day("2025-02-01"));
+    assert_eq!(pages[0].first_day, prices.since);
+    assert_eq!(pages[pages.len() - 1].last_day, last);
+    for pair in pages.windows(2) {
+        assert_eq!(pair[0].last_day.tomorrow().unwrap(), pair[1].first_day);
+    }
+    let days = pages.iter().flat_map(|page| &page.bars).map(|bar| bar.day);
+    assert_eq!(days.collect::<Vec<_>>(), [day("2025-06-02")]);
+    // Without the newest days there is nothing to use.
+    let last = day("2024-10-15");
+    let nothing = source.daily_prices(&one, first, last).await;
+    assert_eq!(nothing.unwrap_err(), DoltHubError::TooSlow);
 }
 
 #[tokio::test]

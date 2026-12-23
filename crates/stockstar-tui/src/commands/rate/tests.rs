@@ -109,6 +109,7 @@ fn trade(store: &mut Store) {
     let update = PriceUpdate {
         asked_from: first,
         asked_to: last,
+        wanted_from: None,
         fetches: vec![PriceFetch {
             source: SourceKind::UpstoxApi,
             first_day: first,

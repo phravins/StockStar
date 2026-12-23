@@ -17,6 +17,9 @@ pub struct PriceHistory {
     /// Every day from here to `asked_to` has been asked for.
     pub asked_from: Date,
     pub asked_to: Date,
+    /// The day from which prices are still wanted, if the source did not give
+    /// all of them.
+    pub wanted_from: Option<Date>,
     pub first: Option<DailyBar>,
     pub last: Option<DailyBar>,
     /// Where the last price came from.
@@ -38,6 +41,9 @@ pub struct PriceHistory {
 pub struct PriceUpdate {
     pub asked_from: Date,
     pub asked_to: Date,
+    /// The day from which prices are still wanted, if the source did not give
+    /// all of them.
+    pub wanted_from: Option<Date>,
     pub fetches: Vec<PriceFetch>,
     /// Drops the stored history first. Used when the source has changed past
     /// prices, because old and new prices must not be mixed.
@@ -61,7 +67,8 @@ pub struct StoredBar {
 
 impl Store {
     pub fn price_history(&self, share: &ShareId) -> Result<Option<PriceHistory>, StoreError> {
-        let sql = "SELECT asked_from, asked_to, rescaled_on, COUNT(b.day), COUNT(b.other_close)
+        let sql = "SELECT asked_from, asked_to, rescaled_on, COUNT(b.day), COUNT(b.other_close),
+                       wanted_from
                    FROM price_history h LEFT JOIN price_bar b ON b.share = h.share
                    WHERE h.share = ?1 GROUP BY h.share";
         let history = self.db.query_row(sql, [share.as_str()], |row| {
@@ -71,6 +78,7 @@ impl Store {
                 rescaled_on: parsed_or_null(row, 2)?,
                 days: row.get(3)?,
                 compared_days: row.get(4)?,
+                wanted_from: parsed_or_null(row, 5)?,
                 source: None,
                 first: None,
                 last: None,
@@ -202,17 +210,19 @@ impl Store {
             )?;
         }
         tx.execute(
-            "INSERT INTO price_history (share, asked_from, asked_to, rescaled_on)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO price_history (share, asked_from, asked_to, rescaled_on, wanted_from)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (share) DO UPDATE SET
                  asked_from = MIN(asked_from, excluded.asked_from),
                  asked_to = MAX(asked_to, excluded.asked_to),
-                 rescaled_on = excluded.rescaled_on",
+                 rescaled_on = excluded.rescaled_on,
+                 wanted_from = excluded.wanted_from",
             params![
                 share.as_str(),
                 update.asked_from.to_string(),
                 update.asked_to.to_string(),
                 rescaled_on,
+                update.wanted_from.map(|day| day.to_string()),
             ],
         )?;
         for fetch in &update.fetches {

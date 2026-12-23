@@ -41,6 +41,9 @@ struct Desk {
     bse: Closes,
     /// The prices of a share in the United States.
     us: Closes,
+    /// The source for the United States gives up on questions about days
+    /// before this one.
+    busy_before: Arc<Mutex<Option<Date>>>,
     /// Days with a price on which the market was closed.
     closed: Arc<Mutex<BTreeSet<Date>>>,
     /// The HTTP status of the answers.
@@ -79,6 +82,17 @@ fn rows(market: &BTreeMap<Date, String>, path: &str) -> String {
         )
     });
     answer(&rows.collect::<Vec<_>>().join(","))
+}
+
+const TOO_SLOW: &str = r#"{"query_execution_status":"Error",
+    "query_execution_message":"query error: context deadline exceeded","rows":[]}"#;
+
+/// Whether a question to DoltHub has a day before this one.
+fn gives_up(path: &str, busy_before: Option<Date>) -> bool {
+    let days = path
+        .split("%27")
+        .filter_map(|part| part.parse::<Date>().ok());
+    busy_before.is_some_and(|busy| days.into_iter().any(|day| day < busy))
 }
 
 fn answer(rows: &str) -> String {
@@ -130,6 +144,8 @@ impl Desk {
         let (shared, code) = (Arc::clone(&market), Arc::clone(&status));
         let (other, shut) = (Arc::clone(&bse), Arc::clone(&closed));
         let abroad = Arc::clone(&us);
+        let busy_before = Arc::<Mutex<Option<Date>>>::default();
+        let busy = Arc::clone(&busy_before);
         let server = FakeServer::start(move |path| {
             let status = code.load(Ordering::SeqCst);
             if status != 200 {
@@ -140,6 +156,8 @@ impl Desk {
                 return (200, pack(US_LIST));
             } else if path.contains("FROM+split") {
                 answer("")
+            } else if path.contains("FROM+ohlcv") && gives_up(path, *busy.lock().unwrap()) {
+                TOO_SLOW.into()
             } else if path.contains("FROM+ohlcv") {
                 rows(&abroad.lock().unwrap(), path)
             } else if path == "/submissions/CIK0000320193.json" {
@@ -176,6 +194,7 @@ impl Desk {
             market,
             bse,
             us,
+            busy_before,
             closed,
             status,
         };
@@ -701,6 +720,7 @@ async fn prices_of_nse_replace_those_of_bse_when_a_share_comes_there() {
     let update = PriceUpdate {
         asked_from: first,
         asked_to: last,
+        wanted_from: None,
         fetches,
         replace: true,
         rescaled_on: None,
@@ -882,6 +902,90 @@ async fn a_split_in_the_united_states_changes_the_whole_history() {
     let now = stored(&desk, share);
     assert_eq!(now.len(), count.min(99) + 1);
     assert!(now.iter().all(|bar| bar.contains(" 50 ")), "{now:?}");
+}
+
+/// The free source can be too busy to give all days at once.
+#[tokio::test]
+async fn a_busy_source_in_the_united_states_loses_nothing() {
+    let mut desk = Desk::new(&[]).await;
+    let share = "US:EXMPL";
+    let history = |desk: &Desk| {
+        let history = desk.store.price_history(&share.parse().unwrap());
+        history.unwrap()
+    };
+    desk.us
+        .lock()
+        .unwrap()
+        .extend(steady("2024-01-01", 521, "100"));
+    let from = Some("2024-01-01");
+
+    // Without the newest days there is nothing to store.
+    *desk.busy_before.lock().unwrap() = Some(day("2025-06-04"));
+    let (outcome, text) = desk.fetch_these(&[share], THURSDAY, from).await;
+    assert_eq!(outcome, Outcome::Problems);
+    assert!(text.contains("DoltHub took too long"), "{text}");
+    assert_eq!(history(&desk), None);
+
+    // The days without a gap up to the last one are stored.
+    *desk.busy_before.lock().unwrap() = Some(day("2025-01-01"));
+    let (outcome, text) = desk.fetch_these(&[share], THURSDAY, from).await;
+    assert_eq!(outcome, Outcome::Problems);
+    assert!(
+        text.contains("run `stockstar fetch US:EXMPL` later"),
+        "{text}"
+    );
+    let part = history(&desk).unwrap();
+    assert!(part.asked_from >= day("2025-01-01") && part.asked_from < day("2025-02-15"));
+    assert_eq!(part.asked_to, day("2025-06-04"));
+    assert_eq!(part.wanted_from, Some(day("2024-01-01")));
+    assert_eq!(part.first.unwrap().day, part.asked_from);
+
+    // A split cannot be judged now, so the stored prices stay as they are.
+    desk.us
+        .lock()
+        .unwrap()
+        .extend(steady("2024-01-01", 522, "50"));
+    *desk.busy_before.lock().unwrap() = Some(day("2025-05-01"));
+    let (outcome, text) = desk.fetch_these(&[share], FRIDAY, None).await;
+    assert_eq!(outcome, Outcome::Problems);
+    assert!(text.contains("DoltHub took too long"), "{text}");
+    let now = stored(&desk, share);
+    assert!(now.iter().all(|bar| bar.contains(" 100 ")), "{now:?}");
+    desk.us
+        .lock()
+        .unwrap()
+        .extend(steady("2024-01-01", 522, "100"));
+
+    // The next run goes on from there without being told to.
+    *desk.busy_before.lock().unwrap() = None;
+    desk.server.take_requests();
+    let (outcome, text) = desk.fetch_these(&[share], FRIDAY, None).await;
+    assert_eq!(outcome, Outcome::Good, "{text}");
+    let whole = history(&desk).unwrap();
+    assert_eq!(whole.asked_from, day("2024-01-01"));
+    assert_eq!((whole.wanted_from, whole.days), (None, 374));
+    let asked = desk.server.take_requests();
+    assert!(asked.iter().all(|path| !path.contains("%272025-04-")));
+    let (_, text) = desk.fetch_these(&[share], FRIDAY, None).await;
+    assert!(!text.contains("busy"), "{text}");
+
+    // After a split, a part of the new history does not replace the whole old one.
+    desk.us
+        .lock()
+        .unwrap()
+        .extend(steady("2024-01-01", 530, "50"));
+    *desk.busy_before.lock().unwrap() = Some(day("2025-01-01"));
+    let later = "2025-06-14T12:00:00Z";
+    let (outcome, text) = desk.fetch_these(&[share], later, None).await;
+    assert_eq!(outcome, Outcome::Problems);
+    assert!(text.contains("DoltHub took too long"), "{text}");
+    assert_eq!(history(&desk).unwrap(), whole);
+    *desk.busy_before.lock().unwrap() = None;
+    let (outcome, _) = desk.fetch_these(&[share], later, None).await;
+    assert_eq!(outcome, Outcome::Good);
+    let last = history(&desk).unwrap();
+    assert_eq!(last.first.unwrap().close.to_string(), "50");
+    assert!(last.days > whole.days);
 }
 
 #[tokio::test]
