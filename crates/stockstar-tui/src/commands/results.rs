@@ -20,6 +20,9 @@ const YEARS: usize = 3;
 /// Results are due this many days after the end of a year or a quarter.
 const YEAR_DUE_DAYS: i32 = 60;
 const QUARTER_DUE_DAYS: i32 = 45;
+/// From this quarter on, NSE lists results as integrated filings on a page of
+/// their own.
+const FIRST_INTEGRATED: Date = Date::constant(2025, 3, 31);
 
 /// Fetches all results that the companies of these shares filed with the SEC.
 /// Shares in India are left out. A company without any results is no problem.
@@ -91,7 +94,7 @@ pub fn needed(
     }
     let ends = period_ends(to_india_time(now).date());
     writeln!(out, "{} ({}, {})\n", share.name, share.symbol, share.id)?;
-    let mut missing = 0;
+    let mut missing = Vec::new();
     for end in &ends {
         let quarter = end.strftime("quarter to %-d %B %Y");
         let mut stored = filings.iter().filter(|filing| filing.period.end() == *end);
@@ -102,12 +105,12 @@ pub fn needed(
                 filing.basis, filing.filed.date
             )?,
             None => {
-                missing += 1;
+                missing.push(*end);
                 writeln!(out, "  MISSING  {quarter}")?;
             }
         }
     }
-    if missing == 0 {
+    if missing.is_empty() {
         writeln!(
             out,
             "\nEverything a rating needs is stored. Run: stockstar rate {}",
@@ -115,23 +118,32 @@ pub fn needed(
         )?;
         return Ok(Outcome::Good);
     }
-    let (exchange, page, find) = if share.venue.on_nse() {
-        ("NSE", page(&share.symbol), String::new())
+    let (exchange, pages) = if share.venue.on_nse() {
+        ("NSE", nse_pages(&share.symbol, &missing))
     } else {
         let code = share.bse_code.as_deref().unwrap_or(&share.symbol);
-        let find = format!(", look up {code}, and go to its financial results");
-        ("BSE", "https://www.bseindia.com".to_owned(), find)
+        let find = format!("look up {code} and go to its financial results");
+        ("BSE", vec![(find, "https://www.bseindia.com".to_owned())])
     };
     writeln!(
         out,
-        "\nThe exact figures are in the files that the company sent to {exchange}:\n  \
-         1. Open {page}{find}\n  \
-         2. For each quarter above, take the consolidated row, or the standalone one if\n     \
-            there is no other, and download its XBRL file. Keep the name of the file.\n  \
+        "\nThe exact figures are in the files that the company sent to {exchange}:\n  1. Open"
+    )?;
+    for (what, page) in &pages {
+        writeln!(out, "     {page}\n       {what}")?;
+    }
+    writeln!(
+        out,
+        "  2. For each quarter above, take the consolidated row, or the standalone one if\n     \
+            there is no other, and download its XBRL file (.xml, not iXBRL). Keep the name\n     \
+            of the file.\n  \
          3. Run: stockstar import\n     \
             It reads all results files in your Downloads folder."
     )?;
-    if open && !open_page(&page) {
+    // Every page has to open, not only the first.
+    let opened = |(_, page): &(String, String)| open_page(page);
+    let failed = open && pages.iter().filter(|page| !opened(page)).count() > 0;
+    if failed {
         writeln!(
             out,
             "\nThe browser could not be started; please open the address yourself"
@@ -162,7 +174,9 @@ fn period_ends(today: Date) -> Vec<Date> {
     quarter.into_iter().chain(years).copied().collect()
 }
 
-fn page(symbol: &str) -> String {
+/// The pages of NSE that list the results of these quarters, each with what to
+/// look for there.
+fn nse_pages(symbol: &str, ends: &[Date]) -> Vec<(String, String)> {
     let mut encoded = String::new();
     for byte in symbol.bytes() {
         if byte.is_ascii_alphanumeric() || byte == b'-' {
@@ -171,9 +185,22 @@ fn page(symbol: &str) -> String {
             encoded.push_str(&format!("%{byte:02X}"));
         }
     }
-    format!(
-        "https://www.nseindia.com/companies-listing/corporate-filings-financial-results?symbol={encoded}"
-    )
+    let page =
+        |name: &str| format!("https://www.nseindia.com/companies-listing/{name}?symbol={encoded}");
+    let mut pages = Vec::new();
+    if ends.iter().any(|end| *end >= FIRST_INTEGRATED) {
+        pages.push((
+            "for March 2025 and later, under \"Integrated Filing - Financials\"".to_owned(),
+            page("corporate-integrated-filing"),
+        ));
+    }
+    if ends.iter().any(|end| *end < FIRST_INTEGRATED) {
+        pages.push((
+            "for the quarters before March 2025".to_owned(),
+            page("corporate-filings-financial-results"),
+        ));
+    }
+    pages
 }
 
 fn open_page(page: &str) -> bool {
@@ -217,7 +244,23 @@ mod tests {
 
     #[test]
     fn symbols_are_safe_in_an_address() {
-        assert!(page("M&M").ends_with("?symbol=M%26M"));
-        assert!(page("BAJAJ-AUTO").ends_with("?symbol=BAJAJ-AUTO"));
+        let address = |symbol| nse_pages(symbol, &[FIRST_INTEGRATED]).remove(0).1;
+        assert!(address("M&M").ends_with("?symbol=M%26M"));
+        assert!(address("BAJAJ-AUTO").ends_with("?symbol=BAJAJ-AUTO"));
+    }
+
+    #[test]
+    fn names_the_page_of_nse_that_has_the_quarter() {
+        let names = |ends: &[&str]| -> Vec<String> {
+            let ends: Vec<Date> = ends.iter().map(|end| end.parse().unwrap()).collect();
+            let pages = nse_pages("TCS", &ends).into_iter();
+            let name = |page: String| page.rsplit('/').next().unwrap().to_owned();
+            pages.map(|(_, page)| name(page)).collect()
+        };
+        let new = "corporate-integrated-filing?symbol=TCS";
+        let old = "corporate-filings-financial-results?symbol=TCS";
+        assert_eq!(names(&["2026-09-30", "2025-03-31"]), [new]);
+        assert_eq!(names(&["2024-12-31", "2024-03-31"]), [old]);
+        assert_eq!(names(&["2025-03-31", "2024-03-31"]), [new, old]);
     }
 }

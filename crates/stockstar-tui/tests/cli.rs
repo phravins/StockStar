@@ -143,7 +143,7 @@ fn a_whole_folder_can_be_imported() {
     for part in [
         "stored   quarter to 31 March 2025, Consolidated, filed 2025-04-25",
         "MISSING  quarter to 31 March 2026",
-        "financial-results?symbol=EXAMPLEIND",
+        "corporate-integrated-filing?symbol=EXAMPLEIND",
     ] {
         assert!(text.contains(part), "{part} is not in\n{text}");
     }

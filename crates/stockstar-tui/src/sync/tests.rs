@@ -689,7 +689,7 @@ async fn a_share_only_on_bse_has_the_prices_of_bse() {
     assert!(!text.contains("Close on BSE"), "{text}");
     let text = desk.shown(|store, out| results::needed(store, "ONLYBSE", false, now, out));
     assert!(
-        text.contains("https://www.bseindia.com, look up 512345"),
+        text.contains("https://www.bseindia.com\n       look up 512345"),
         "{text}"
     );
 }

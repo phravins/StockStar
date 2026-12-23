@@ -101,7 +101,7 @@ stockstar results TCS --open
 
 | Option | What it does |
 | --- | --- |
-| `--open` | Opens the page of the exchange in your browser |
+| `--open` | Opens the pages of the exchange in your browser |
 
 ## import
 

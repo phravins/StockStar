@@ -100,11 +100,19 @@ SAFFRON INDUSTRIES LIMITED (SAFFRONIND, INE034Q01017)
   MISSING  quarter to 31 March 2024
 ```
 
-`--open` also opens the right page of the exchange in your browser. There:
+`--open` also opens the right pages of the exchange in your browser. NSE has two:
+
+| Quarter | Page on NSE |
+| --- | --- |
+| March 2025 and later | [Integrated Filing](https://www.nseindia.com/companies-listing/corporate-integrated-filing), under **Integrated Filing - Financials** |
+| Before March 2025 | [Financial Results](https://www.nseindia.com/companies-listing/corporate-filings-financial-results) |
+
+There:
 
 1. Find the row of each quarter in the list. Take the **consolidated** row, or the standalone
    one if there is no other.
-2. Download its **XBRL** file. Do this for every quarter in the list.
+2. Download its **XBRL** file, which ends in `.xml`. The iXBRL file is for reading only. Do this
+   for every quarter in the list.
 3. Leave the files in your Downloads folder and **keep their names**, because the names hold
    the filing date.
 
