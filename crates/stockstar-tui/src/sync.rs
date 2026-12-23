@@ -15,8 +15,8 @@ use std::{
 use anyhow::Result;
 use jiff::{Timestamp, ToSpan, civil::Date};
 use stockstar_core::{
-    DailyBar, HeldBar, Listing, PriceFetch, before_listing, compare, has_jump, out_of_place,
-    to_india_time,
+    DailyBar, HeldBar, Isin, Listing, PriceFetch, before_listing, compare, last_jump, out_of_place,
+    rating::since_last_jump, to_india_time,
 };
 use stockstar_sources::upstox::{Exchange, Upstox, UpstoxError};
 use stockstar_store::{PriceHistory, PriceUpdate, Store};
@@ -302,6 +302,22 @@ pub fn write_state(store: &Store, share: &Listing, out: &mut impl Write) -> Resu
         history.asked_to,
         history.compared_days
     )?;
+    write_jump(store, &share.isin, out)
+}
+
+/// Names the last day on which the price moved further than trading allows.
+pub fn write_jump(store: &Store, isin: &Isin, out: &mut impl Write) -> Result<()> {
+    let bars = store.prices_since(isin, Date::MIN)?;
+    let (after, _) = since_last_jump(&bars);
+    let before = bars[..bars.len() - after.len()].last();
+    if let (Some(before), Some(after)) = (before, after.first()) {
+        writeln!(
+            out,
+            "  jump from {} on {} to {} on {}, as in a demerger, an unadjusted split or a long suspension: do not \
+             compare the prices before and after it",
+            before.close, before.day, after.open, after.day
+        )?;
+    }
     Ok(())
 }
 
@@ -369,7 +385,9 @@ async fn collect(
     let changed = !job.stored.iter().all(same);
     let rescaled = job.stored.iter().any(rescaled);
     // What a jump means shows only next to the rest of the history.
-    let jumped = pages.iter().any(|pages| has_jump(&days_of(pages)));
+    let jumped = pages
+        .iter()
+        .any(|pages| last_jump(&days_of(pages)).is_some());
     let (first, last) = job.whole;
     if (changed || jumped) && ranges != [job.whole] {
         ranges = vec![job.whole];
@@ -391,7 +409,7 @@ async fn collect(
     for (range, pages) in ranges.iter().zip(&mut pages) {
         hold_closed_days(pages, market);
         if !job.share.on_bse {
-            let odd = out_of_place(&days_of(pages));
+            let odd = out_of_place(&days_of(pages), &[]);
             hold(pages, odd);
             continue;
         }
@@ -411,7 +429,9 @@ async fn collect(
         }
         let mut comparison = compare(&days_of(pages), &other);
         hold(pages, comparison.wrong);
-        let rest = out_of_place(&days_of(pages));
+        let far: BTreeSet<Date> = comparison.disputed.iter().map(|two| two.day).collect();
+        let near = comparison.days.iter().filter(|day| !far.contains(day));
+        let rest = out_of_place(&days_of(pages), &near.copied().collect::<Vec<_>>());
         let gone: BTreeSet<Date> = rest.iter().map(|held| held.day).collect();
         comparison.days.retain(|day| !gone.contains(day));
         comparison.disputed.retain(|two| !gone.contains(&two.day));

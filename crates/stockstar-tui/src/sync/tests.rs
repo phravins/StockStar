@@ -465,6 +465,18 @@ async fn a_jump_that_is_taken_back_is_held_back() {
     desk.market.lock().unwrap().extend(wrong);
     let (_, text) = desk.fetch(THURSDAY, Some("2025-05-20")).await;
     assert!(!text.contains("held back"), "{text}");
+    let jump = "jump from 10 on 2025-05-23 to 50 on 2025-05-24, as in a demerger";
+    assert!(text.contains(jump), "{text}");
+    let mut shown = Vec::new();
+    prices::show(
+        &desk.store,
+        "EXAMPLEIND",
+        5,
+        THURSDAY.parse().unwrap(),
+        &mut shown,
+    )
+    .unwrap();
+    assert!(String::from_utf8(shown).unwrap().contains(jump));
     // Nothing is stored any more that says when the price jumped, so the next
     // run asks for the whole history.
     desk.trade(&[("2025-06-05", "10")]);
@@ -474,7 +486,7 @@ async fn a_jump_that_is_taken_back_is_held_back() {
     assert!(
         text.contains(
             "12 days held back, from 2025-05-24: the close of 50 is on a wrong scale: all \
-             prices from 2025-05-24 to 2025-06-04 are 5 times too high"
+             prices from 2025-05-24 to 2025-06-04 are about 5 times too high"
         ),
         "{text}"
     );

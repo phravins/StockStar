@@ -28,5 +28,5 @@ pub use metric::{Metric, MetricKind};
 pub use number::group_indian;
 pub use period::{Period, PeriodError, PeriodLength};
 pub use price::{DailyBar, HeldBar, PriceFetch};
-pub use scale::{before_listing, has_jump, out_of_place};
+pub use scale::{before_listing, last_jump, out_of_place};
 pub use text::clean_text;

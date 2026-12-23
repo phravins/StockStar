@@ -39,6 +39,11 @@ const FOREIGN: Decimal = Decimal::from_parts(15, 0, 0, false, 1);
 pub(crate) const ABSURD: Decimal = Decimal::from_parts(10, 0, 0, false, 0);
 /// Longer without a price, the share was not traded there.
 pub(crate) const LONGEST_BREAK_DAYS: i32 = 30;
+/// A stretch of this many days with one ratio is on a wrong scale for sure,
+/// even when the price also moved by itself on the day on which it ends.
+const VERY_LONG: usize = 20;
+/// Exchanges stop most shares at a fall of 20%, which has the size 1.25.
+const BEYOND_THE_LIMIT: Decimal = Decimal::from_parts(126, 0, 0, false, 2);
 /// Below this many days, only an impossible jump on both sides is proof.
 const LONG_ENOUGH: usize = 3;
 
@@ -182,6 +187,19 @@ fn is_wrong_scale(
             .any(|two| size(divide(two[1].close, two[0].close)) >= limit);
         here >= limit && at_once && there <= calm
     };
+    // Both prices moved, but the scale of the other one ends without a break.
+    let more_here = |(from, to): &(Pair, Pair)| {
+        let here = size(divide(to.close, from.close));
+        let there = size(divide(to.other, from.other));
+        let ratio = divide(from.ratio(), to.ratio());
+        let much_more = here - Decimal::ONE >= (there - Decimal::ONE) * Decimal::from(3);
+        size(ratio) >= JUMP
+            && here > there
+            && (much_more || here >= BEYOND_THE_LIMIT && there < BEYOND_THE_LIMIT)
+    };
+    if run.len() >= VERY_LONG && !steps.is_empty() && steps.iter().all(more_here) {
+        return true;
+    }
     // One side is enough only when the jump there is beyond doubt.
     let proven = steps.len() == 2
         || (!short
@@ -350,6 +368,22 @@ mod tests {
         let result = compare(&there, &here);
         assert_eq!(wrong_days(&result), [1, 2, 3]);
         assert_eq!(compare(&here, &there).wrong, []);
+    }
+
+    /// As for two real shares whose bonus is missing on BSE. The price moved by
+    /// itself on the day of the bonus.
+    #[test]
+    fn a_long_stretch_can_end_on_a_day_with_news() {
+        for (before, after) in [("147.23", "170.45"), ("146", "152")] {
+            let mut here = [before; 25];
+            here[24] = after;
+            let mut there = ["219"; 25];
+            there[24] = after;
+            let (here, there) = (bars(&here), bars(&there));
+            assert_eq!(compare(&there, &here).wrong.len(), 24);
+            let result = compare(&here, &there);
+            assert_eq!((result.wrong.len(), result.disputed.len()), (0, 0));
+        }
     }
 
     #[test]

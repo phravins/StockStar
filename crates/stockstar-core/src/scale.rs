@@ -10,11 +10,19 @@ use rust_decimal::Decimal;
 
 use crate::{
     DailyBar, HeldBar,
-    compare::{ABSURD, LONGEST_BREAK_DAYS, NOTABLE, SAME_RATIO, divide, size},
+    compare::{ABSURD, LONGEST_BREAK_DAYS, NOTABLE, divide, size},
 };
 
 /// From one day to the next no share goes this far by trading.
 const JUMP: Decimal = Decimal::from_parts(19, 0, 0, false, 1);
+/// How far the way back may differ from the way there, as the price moves by
+/// itself on both days.
+const SAME_FACTOR: Decimal = Decimal::from_parts(12, 0, 0, false, 1);
+/// Nor does it go this far by a split, a dividend or anything else.
+const BEYOND_ANY_EVENT: Decimal = Decimal::from_parts(1000, 0, 0, false, 0);
+/// After a pause of more than a year, this much is enough.
+const FAR: Decimal = Decimal::from_parts(3, 0, 0, false, 0);
+const LONG_PAUSE_DAYS: i32 = 365;
 
 /// Gives the days of `bars` from before the share was listed. They belong to an
 /// older share, often one that used the same symbol. A new share starts on both
@@ -28,7 +36,7 @@ pub fn before_listing(bars: &[DailyBar], other: &[DailyBar]) -> Vec<HeldBar> {
     };
     let restart = bars
         .windows(2)
-        .position(|two| two[1].day == listed && is_pause(two));
+        .position(|two| two[1].day == listed && days_between(two) > LONGEST_BREAK_DAYS);
     let older = restart.map_or(&[][..], |place| &bars[..=place]);
     older
         .iter()
@@ -43,41 +51,57 @@ pub fn before_listing(bars: &[DailyBar], other: &[DailyBar]) -> Vec<HeldBar> {
 }
 
 /// Gives the days of `bars`, which are oldest first, that do not fit.
-pub fn out_of_place(bars: &[DailyBar]) -> Vec<HeldBar> {
-    let mut restart = steps(bars).filter(|step| step.pause && size(step.factor) >= ABSURD);
-    let start = restart.next_back().map_or(0, |step| step.place);
+///
+/// `confirmed` are the days on which another exchange had the same price. So
+/// they belong to this share, whatever happened during a pause after them.
+pub fn out_of_place(bars: &[DailyBar], confirmed: &[Date]) -> Vec<HeldBar> {
+    let first_confirmed = confirmed.iter().min();
+    let restart = |step: &Step| {
+        let limit = if step.days > LONG_PAUSE_DAYS {
+            FAR
+        } else if step.days > LONGEST_BREAK_DAYS {
+            ABSURD
+        } else {
+            BEYOND_ANY_EVENT
+        };
+        let is_confirmed = first_confirmed.is_some_and(|first| *first < bars[step.place].day);
+        size(step.factor) >= limit && (limit == BEYOND_ANY_EVENT || !is_confirmed)
+    };
+    let start = steps(bars).rfind(restart).map_or(0, |step| step.place);
     let mut held: Vec<HeldBar> = bars[..start]
         .iter()
         .map(|bar| HeldBar {
             day: bar.day,
-            reason: before_a_pause(bar, &bars[start]),
+            reason: before_a_restart(bar, &bars[start]),
         })
         .collect();
 
-    let mut jumps = steps(bars)
-        .filter(|step| step.place > start && !step.pause && step.is_jump())
-        .peekable();
-    while let Some(there) = jumps.next() {
-        let returns = |back: &Step| {
-            back.factor
-                .checked_mul(there.factor)
-                .is_some_and(|both| size(both) <= SAME_RATIO)
-        };
-        let Some(back) = jumps.next_if(returns) else {
+    let jumps: Vec<Step> = steps(bars)
+        .filter(|step| step.place > start && step.days <= LONGEST_BREAK_DAYS && step.is_jump())
+        .collect();
+    // The newest prices are right, so the pairs are looked for from the end.
+    let mut rest = &jumps[..];
+    while let [before @ .., there, back] = rest {
+        let both = there.factor.checked_mul(back.factor);
+        if both.is_none_or(|both| size(both) > SAME_FACTOR) {
+            rest = &rest[..rest.len() - 1];
             continue;
-        };
+        }
+        rest = before;
         let (first, last) = (bars[there.place].day, bars[back.place - 1].day);
         held.extend(bars[there.place..back.place].iter().map(|bar| HeldBar {
             day: bar.day,
             reason: jumped_and_back(bar, there.factor, first, last),
         }));
     }
+    held.sort_by_key(|held| held.day);
     held
 }
 
-/// Whether the price jumps anywhere, for whatever reason.
-pub fn has_jump(bars: &[DailyBar]) -> bool {
-    steps(bars).any(|step| step.is_jump())
+/// The day of the last jump of the price, for whatever reason.
+pub fn last_jump(bars: &[DailyBar]) -> Option<Date> {
+    let jump = steps(bars).rfind(Step::is_jump)?;
+    Some(bars[jump.place].day)
 }
 
 struct Step {
@@ -85,7 +109,8 @@ struct Step {
     place: usize,
     /// The opening price as a multiple of the close before it.
     factor: Decimal,
-    pause: bool,
+    /// The days since the day before.
+    days: i32,
     /// Not just one step of the price of a share that costs next to nothing.
     notable: bool,
 }
@@ -100,18 +125,18 @@ fn steps(bars: &[DailyBar]) -> impl DoubleEndedIterator<Item = Step> {
     bars.windows(2).enumerate().map(|(place, two)| Step {
         place: place + 1,
         factor: divide(two[1].open, two[0].close),
-        pause: is_pause(two),
+        days: days_between(two),
         notable: (two[1].open - two[0].close).abs() > NOTABLE,
     })
 }
 
-fn is_pause(two: &[DailyBar]) -> bool {
-    (two[1].day - two[0].day).get_days() > LONGEST_BREAK_DAYS
+fn days_between(two: &[DailyBar]) -> i32 {
+    (two[1].day - two[0].day).get_days()
 }
 
-fn before_a_pause(bar: &DailyBar, next: &DailyBar) -> String {
+fn before_a_restart(bar: &DailyBar, next: &DailyBar) -> String {
     format!(
-        "the close of {} does not belong to this share: after a pause it starts at {} on {}",
+        "the close of {} does not fit the prices that start at {} on {}",
         bar.close, next.open, next.day
     )
 }
@@ -123,7 +148,7 @@ fn jumped_and_back(bar: &DailyBar, factor: Decimal, first: Date, last: Date) -> 
         (size(factor), "low")
     };
     format!(
-        "the close of {} is on a wrong scale: all prices from {first} to {last} are {} times too {way}",
+        "the close of {} is on a wrong scale: all prices from {first} to {last} are about {} times too {way}",
         bar.close,
         times.round_dp(1).normalize()
     )
@@ -164,15 +189,21 @@ mod tests {
     /// As in 2021 for a real share that trades on NSE only.
     #[test]
     fn a_jump_that_is_taken_back_is_wrong() {
-        let held = out_of_place(&bars(&["8", "8.4", "42", "45", "41.7", "8.25", "8.3"]));
+        let held = out_of_place(&bars(&["8", "8.4", "42", "45", "41.7", "8.25", "8.3"]), &[]);
         assert_eq!(days(&held), [3, 4, 5]);
         assert_eq!(
             held[0].reason,
             "the close of 42 is on a wrong scale: all prices from 2025-04-03 to 2025-04-05 \
-             are 5 times too high"
+             are about 5 times too high"
         );
-        let held = out_of_place(&bars(&["100", "10", "100"]));
+        let held = out_of_place(&bars(&["100", "10", "100"]), &[]);
         assert!(held[0].reason.ends_with("10 times too low"));
+        // As for a real share: high and low by turns, and low at the end.
+        let held = out_of_place(
+            &bars(&["30", "300", "301", "31", "305", "28", "40", "410", "38"]),
+            &[],
+        );
+        assert_eq!(days(&held), [2, 3, 5, 8]);
     }
 
     #[test]
@@ -190,19 +221,27 @@ mod tests {
             &["10"],
             &[],
         ] {
-            assert_eq!(out_of_place(&bars(closes)), [], "{closes:?}");
+            assert_eq!(out_of_place(&bars(closes), &[]), [], "{closes:?}");
         }
     }
 
     #[test]
     fn prices_from_before_a_pause_can_belong_to_something_else() {
-        let held = out_of_place(&bars(&["646", "640", "0", "6.5", "6.8"]));
+        let held = out_of_place(&bars(&["646", "640", "0", "6.5", "6.8"]), &[]);
         assert_eq!(days(&held), [1, 2]);
         assert_eq!(
             held[1].reason,
-            "the close of 640 does not belong to this share: after a pause it starts at 6.5 \
-             on 2025-07-12"
+            "the close of 640 does not fit the prices that start at 6.5 on 2025-07-12"
         );
+        // Real: a share that was suspended for almost two years.
+        let suspended = bars(&["646", "640", "0", "6.5", "6.8"]);
+        assert_eq!(out_of_place(&suspended, &[suspended[1].day]), []);
+        assert_eq!(out_of_place(&suspended, &[suspended[2].day]).len(), 2);
+        // Real, on both exchanges: 0.15 one day and 527 the next.
+        let held = out_of_place(&bars(&["0.15", "0.15", "527", "578"]), &[]);
+        assert_eq!(days(&held), [1, 2]);
+        // A special dividend of nearly the whole price, or 100 shares made one.
+        assert_eq!(out_of_place(&bars(&["717", "9", "900", "910"]), &[]), []);
     }
 
     /// As for many companies that were listed from 2020 on.
@@ -226,6 +265,6 @@ mod tests {
     fn absurd_prices_do_not_panic() {
         let max = Decimal::MAX.to_string();
         let tiny = Decimal::from_i128_with_scale(1, 28).to_string();
-        out_of_place(&bars(&[&max, &tiny, &max, "0", &tiny]));
+        out_of_place(&bars(&[&max, &tiny, &max, "0", &tiny]), &[]);
     }
 }

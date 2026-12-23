@@ -4,9 +4,12 @@ use jiff::civil::{Date, Time};
 use rust_decimal::Decimal;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
-use stockstar_core::{DailyBar, HeldBar, parse_date};
+use stockstar_core::{DailyBar, HeldBar, last_jump, parse_date};
 
 use super::UpstoxError;
+
+/// With this many contradicting days, a history mixes two shares.
+const MIXED: usize = 3;
 
 #[derive(Deserialize)]
 pub(super) struct Candles<'a> {
@@ -53,12 +56,18 @@ impl Candles<'_> {
         if let Some(bar) = days.iter().find(|bar| bar.day < first || bar.day > last) {
             return Err(bad(format!("{} is outside {first} to {last}", bar.day)));
         }
+        // Either price can come on the other days of a mix, which ends with the
+        // last jump from one to the other.
+        let mixed_until = twice.last().filter(|_| twice.len() >= MIXED).copied();
+        let mixed_until = mixed_until.max(mixed_until.and(last_jump(&days)));
         let mut bars = Vec::with_capacity(days.len());
         let mut held = Vec::new();
         for bar in days {
             let problem = if twice.contains(&bar.day) {
                 // Real: prices of something else among those of the share.
                 Some("there are two different prices for this day")
+            } else if mixed_until.is_some_and(|until| bar.day < until) {
+                Some("the history mixes the prices of two shares until some time after this day")
             } else if overflown.contains(&bar.day) {
                 // Real: a volume of more than two thousand million that ran over.
                 Some("the volume is negative")
@@ -186,6 +195,32 @@ mod tests {
             held[0].reason,
             "there are two different prices for this day"
         );
+    }
+
+    #[test]
+    fn a_mix_of_two_shares_is_held_until_it_ends() {
+        let row = |day: u32, price: u32| {
+            format!(r#"["2025-04-{day:02}T00:00:00+05:30",{price},{price},{price},{price},5,0]"#)
+        };
+        let closes = [
+            (1, 50),
+            (2, 50),
+            (2, 13),
+            (3, 50),
+            (3, 13),
+            (4, 13),
+            (5, 50),
+            (5, 13),
+            (6, 13),
+            (7, 50),
+            (8, 20),
+            (9, 20),
+        ];
+        let rows: Vec<_> = closes.map(|(day, price)| row(day, price)).into();
+        let (bars, held) = read(&rows.join(",")).unwrap();
+        let days: Vec<_> = bars.iter().map(|bar| bar.day.day()).collect();
+        assert_eq!((days, held.len()), (vec![8, 9], 7));
+        assert!(held[0].reason.starts_with("the history mixes"));
     }
 
     #[test]

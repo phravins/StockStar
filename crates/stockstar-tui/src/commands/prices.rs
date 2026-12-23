@@ -86,6 +86,7 @@ pub fn show(
         "{} compared with BSE; the market was open on {} more days without a price here",
         history.compared_days, history.missing_days
     )?;
+    sync::write_jump(store, &company.isin, out)?;
     if history.asked_to < sync::last_complete_day(now) {
         writeln!(
             out,
