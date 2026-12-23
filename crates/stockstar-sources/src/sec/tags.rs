@@ -87,10 +87,18 @@ const US_GAAP_INTEREST: &[&str] = &[
     "InterestExpenseNonoperating",
 ];
 
+/// Only a part of the revenue of an insurer. It is read to notice a total that
+/// leaves it out, and never stands for the total.
+pub(super) const INSURANCE_REVENUE: &str = "InsuranceRevenue";
+
 const IFRS: &[(Metric, &[&str])] = &[
     (
         Metric::Revenue,
-        &["Revenue", "RevenueFromContractsWithCustomers"],
+        &[
+            "Revenue",
+            "RevenueFromContractsWithCustomers",
+            INSURANCE_REVENUE,
+        ],
     ),
     (
         Metric::InterestEarned,

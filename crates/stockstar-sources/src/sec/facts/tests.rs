@@ -179,3 +179,99 @@ fn interest_costs_a_bank_its_business() {
     assert_eq!(metric(EntityKind::Bank), Metric::InterestExpended);
     assert_eq!(metric(EntityKind::General), Metric::FinanceCosts);
 }
+
+/// A yearly report with these values of the year 2024 and of its last day.
+fn report(standard: &str, unit: &str, values: &[(&str, i64)]) -> FilingRecord {
+    let tags = values.iter().map(|(tag, value)| {
+        let start = match *tag {
+            "Assets" | "LiabilitiesAndStockholdersEquity" => "",
+            _ => r#""start":"2024-01-01","#,
+        };
+        format!(
+            r#""{tag}":{{"units":{{"{unit}":[{{{start}"end":"2024-12-31","val":{value},"accn":"0000000001-25-000001","form":"10-K","filed":"2025-02-20"}}]}}}}"#
+        )
+    });
+    let tags: Vec<String> = tags.collect();
+    let text = format!(r#"{{"facts":{{"{standard}":{{{}}}}}}}"#, tags.join(","));
+    read_as(&text, EntityKind::General).unwrap().remove(0)
+}
+
+const WHOLE_YEAR: &str = "2024-01-01..2024-12-31";
+
+/// As in the yearly report of a large company for 2014, which gave its sales in
+/// the United States as the total.
+#[test]
+fn a_total_that_is_less_than_a_part_is_held_back() {
+    let values = [
+        ("Revenues", 28_400),
+        ("SalesRevenueNet", 82_006),
+        ("NetIncomeLoss", 5),
+    ];
+    let filing = report("us-gaap", "USD", &values);
+    assert_eq!(value(&filing, Metric::Revenue, WHOLE_YEAR), None);
+    let reason = &filing.held[0].reason;
+    assert!(
+        reason.contains("28400") && reason.contains("82006"),
+        "{reason}"
+    );
+
+    // Insurers can tag their other revenue as the total.
+    let values = [
+        ("Revenue", 8_129),
+        ("InsuranceRevenue", 28_888),
+        ("ProfitLoss", 5),
+    ];
+    let filing = report("ifrs-full", "CAD", &values);
+    assert_eq!(value(&filing, Metric::Revenue, WHOLE_YEAR), None);
+    assert_eq!(filing.held.len(), 1);
+
+    // The part alone is not shown as the total.
+    let filing = report("ifrs-full", "CAD", &[values[1], values[2]]);
+    assert_eq!(value(&filing, Metric::Revenue, WHOLE_YEAR), None);
+    assert_eq!(filing.held, []);
+}
+
+#[test]
+fn losses_and_taxes_do_not_make_a_total_wrong() {
+    // The total of an oil company that lost on its shares in others.
+    let contracts = "RevenueFromContractWithCustomerExcludingAssessedTax";
+    let filing = report(
+        "us-gaap",
+        "USD",
+        &[("Revenues", 44_995), (contracts, 45_631)],
+    );
+    assert_eq!(
+        value(&filing, Metric::Revenue, WHOLE_YEAR).unwrap(),
+        "44995"
+    );
+    // Sales of tobacco with and without the tax on it.
+    let with_tax = "RevenueFromContractWithCustomerIncludingAssessedTax";
+    let filing = report(
+        "us-gaap",
+        "USD",
+        &[("Revenues", 37_878), (with_tax, 93_000)],
+    );
+    assert_eq!(
+        value(&filing, Metric::Revenue, WHOLE_YEAR).unwrap(),
+        "37878"
+    );
+}
+
+#[test]
+fn total_assets_count_only_with_their_balance_sheet() {
+    let year = &filings()[1];
+    let sums = |metric| {
+        let figures = year.figures.iter().filter(move |f| f.metric == metric);
+        figures.map(|f| f.period).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        sums(Metric::TotalAssets),
+        sums(Metric::EquityAndLiabilities)
+    );
+    // Some companies never tag the other side.
+    let filing = report("us-gaap", "USD", &[("Assets", 100), ("NetIncomeLoss", 5)]);
+    assert_eq!(
+        value(&filing, Metric::TotalAssets, "2024-12-31").unwrap(),
+        "100"
+    );
+}

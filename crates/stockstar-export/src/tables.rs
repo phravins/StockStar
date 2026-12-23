@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::{ToSpan, civil::Date};
 use rust_decimal::Decimal;
 use stockstar_core::{
-    Currency, DailyBar, Digits, Figure, Market, Metric, MetricKind, Period, PeriodLength,
-    StoredFigure,
+    AccountingStandard, Currency, DailyBar, Digits, Figure, Market, Metric, MetricKind, Period,
+    PeriodLength, StoredFigure,
     rating::{
         Assessment, CheckKind, CheckState, Measure, Reading, Score, Unit, Verdict, since_last_jump,
     },
@@ -402,6 +402,15 @@ pub fn statement(report: &Report, which: Statement, most: usize) -> Option<Table
         .basis
         .map_or(String::new(), |basis| format!("{basis} figures. "));
     let mut note = basis + which.note();
+    if report.market() == Market::UnitedStates && which != Statement::BalanceSheet {
+        note += " Amounts per share are as filed: after a split, only the years in later filings \
+                 are on the new scale.";
+    }
+    let is_foreign = |stored: &StoredFigure| stored.standard == AccountingStandard::Ifrs;
+    if report.market() == Market::UnitedStates && report.figures.iter().any(is_foreign) {
+        note += " One share on an exchange in the United States can stand for several shares of \
+                 the company.";
+    }
     if let Some(newer) = &report.newer {
         note += &format!(" Note: {newer}.");
     }

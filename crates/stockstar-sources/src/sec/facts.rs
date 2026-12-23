@@ -13,7 +13,7 @@ use stockstar_core::{
     SourceRecord, clean_text, parse_date,
 };
 
-use super::tags::{Form, TAXONOMIES, form, tags};
+use super::tags::{Form, INSURANCE_REVENUE, TAXONOMIES, form, tags};
 use crate::{http::json_place, local_file::sha256_hex};
 
 #[derive(Deserialize)]
@@ -229,7 +229,14 @@ fn own_currency(candidates: &[Candidate]) -> Option<Currency> {
 /// different values, neither can be trusted over the other.
 fn choose(candidates: impl Iterator<Item = Candidate>) -> (Vec<Figure>, Vec<HeldFact>) {
     let mut best: BTreeMap<(Metric, Period), Vec<Candidate>> = BTreeMap::new();
+    let mut largest_sales: BTreeMap<Period, Decimal> = BTreeMap::new();
     for candidate in candidates {
+        // Sales with the tax on them can be larger than the revenue.
+        if candidate.metric == Metric::Revenue && !candidate.tag.contains("IncludingAssessedTax") {
+            let largest = largest_sales.entry(candidate.period);
+            let largest = largest.or_insert(candidate.value);
+            *largest = candidate.value.max(*largest);
+        }
         match best.entry((candidate.metric, candidate.period)) {
             Entry::Vacant(slot) => {
                 slot.insert(vec![candidate]);
@@ -258,6 +265,25 @@ fn choose(candidates: impl Iterator<Item = Candidate>) -> (Vec<Figure>, Vec<Held
             });
             continue;
         }
+        if metric == Metric::Revenue {
+            if first.tag.ends_with(INSURANCE_REVENUE) {
+                continue;
+            }
+            // Some filings tag the sales of one business or country as the
+            // total. Losses that count as revenue explain a small difference.
+            let largest = largest_sales.get(&period).copied().unwrap_or_default();
+            if first.value * Decimal::from(10) < largest * Decimal::from(9) {
+                held.push(HeldFact {
+                    metric,
+                    tag: first.tag.clone(),
+                    reason: format!(
+                        "the total of {} for {period} is less than its part of {largest}",
+                        first.value
+                    ),
+                });
+                continue;
+            }
+        }
         figures.push(Figure {
             metric,
             period,
@@ -266,8 +292,23 @@ fn choose(candidates: impl Iterator<Item = Candidate>) -> (Vec<Figure>, Vec<Held
             tag: first.tag.clone(),
         });
     }
+    leave_out_lone_totals(&mut figures);
     hold_unbalanced(&mut figures, &mut held);
     (figures, held)
+}
+
+/// Notes often repeat the total assets of an earlier day in a changed form and
+/// without the rest of that balance sheet. The filing with all of it counts.
+fn leave_out_lone_totals(figures: &mut Vec<Figure>) {
+    let sums = figures
+        .iter()
+        .filter(|figure| figure.metric == Metric::EquityAndLiabilities);
+    let whole: BTreeSet<Period> = sums.map(|figure| figure.period).collect();
+    if !whole.is_empty() {
+        figures.retain(|figure| {
+            figure.metric != Metric::TotalAssets || whole.contains(&figure.period)
+        });
+    }
 }
 
 /// Both sides of a balance sheet have the same sum. If they do not, one of the
