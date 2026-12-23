@@ -89,7 +89,7 @@ pub async fn run(
         writeln!(
             out,
             "No results are stored, so the files hold prices only. See: stockstar results {}",
-            report.symbol
+            report.share.typed(&report.symbol)
         )?;
     }
     Ok(Outcome::Good)

@@ -57,7 +57,7 @@ enum Command {
     },
     /// Show a company's stored daily prices
     Prices {
-        /// ISIN or symbol
+        /// Symbol, ISIN or BSE number, or US:SYMBOL
         company: String,
         /// How many of the latest days to show
         #[arg(long, default_value_t = 10)]
@@ -65,7 +65,7 @@ enum Command {
     },
     /// Say which results a rating of a company still needs, and where to get them
     Results {
-        /// Symbol or ISIN
+        /// Symbol, ISIN or BSE number, or US:SYMBOL
         company: String,
         /// Open the page with the files in the browser
         #[arg(long)]
@@ -75,7 +75,7 @@ enum Command {
     Import(ImportArgs),
     /// Rate companies from 1 to 5 stars, or say what is missing
     Rate {
-        /// ISIN or symbol, for the full account [default: a list of all companies]
+        /// Symbol, ISIN or BSE number, or US:SYMBOL, for the full account [default: a list of all companies]
         company: Option<String>,
         /// standalone or consolidated [default: consolidated, if stored]
         #[arg(long)]
@@ -85,7 +85,7 @@ enum Command {
     Export(ExportArgs),
     /// Show a company's figures and where each one came from
     Show {
-        /// ISIN or symbol
+        /// Symbol, ISIN or BSE number, or US:SYMBOL
         company: String,
         /// standalone or consolidated [default: consolidated, if stored]
         #[arg(long)]
@@ -96,7 +96,7 @@ enum Command {
     },
     /// List a company's filings, their versions and any figures held back
     Filings {
-        /// ISIN or symbol
+        /// Symbol, ISIN or BSE number, or US:SYMBOL
         company: String,
     },
     /// List the stored companies
@@ -138,7 +138,7 @@ struct ImportArgs {
 
 #[derive(clap::Args)]
 struct ExportArgs {
-    /// Symbol or ISIN
+    /// Symbol, ISIN or BSE number, or US:SYMBOL
     company: String,
     /// One kind of file, or several with commas [default: all three]
     #[arg(long, value_delimiter = ',')]

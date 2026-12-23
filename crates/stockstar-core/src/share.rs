@@ -69,6 +69,15 @@ impl ShareId {
         self.0.strip_prefix(US)
     }
 
+    /// What to type for this share in a command. A symbol alone means the share in
+    /// India if both countries use it.
+    pub fn typed<'a>(&'a self, symbol: &'a str) -> &'a str {
+        match self.market() {
+            Market::India => symbol,
+            Market::UnitedStates => self.as_str(),
+        }
+    }
+
     /// The ISIN, if the share is known by one.
     pub fn isin(&self) -> Option<Isin> {
         self.0.parse().ok()
@@ -120,6 +129,8 @@ mod tests {
         assert_eq!(apple.us_symbol(), Some("BRK.B"));
         assert_eq!(apple.isin(), None);
         assert_eq!(apple.to_string(), "US:BRK.B");
+        assert_eq!(apple.typed("BRK.B"), "US:BRK.B");
+        assert_eq!(reliance.typed("RELIANCE"), "RELIANCE");
     }
 
     /// Symbols become a part of questions to a database.

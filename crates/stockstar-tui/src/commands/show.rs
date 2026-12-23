@@ -55,7 +55,7 @@ pub(super) fn find(store: &Store, company: &str) -> Result<CompanySummary> {
             Some(share) => bail!(
                 "nothing is stored for {}; get its prices with `stockstar fetch {}`",
                 share.name,
-                share.symbol
+                share.id.typed(&share.symbol)
             ),
             None => bail!("{company} is not stored; look for it with `stockstar search`"),
         },

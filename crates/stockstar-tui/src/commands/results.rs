@@ -85,7 +85,7 @@ pub fn needed(
             share.name,
             share.id,
             filings.len(),
-            share.symbol
+            share.id
         )?;
         return Ok(Outcome::Good);
     }
