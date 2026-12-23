@@ -2,6 +2,7 @@
 //! value comes back with the file, date and version it was taken from.
 
 mod error;
+mod listings;
 mod migrate;
 mod prices;
 mod read;
@@ -11,7 +12,7 @@ use std::{path::Path, time::Duration};
 
 pub use error::StoreError;
 pub use prices::{PriceHistory, PriceUpdate, StoredBar};
-pub use read::{CompanySummary, StoredFigure, StoredFiling};
+pub use read::{CompanySummary, StoredFiling};
 use rusqlite::Connection;
 pub use write::Saved;
 

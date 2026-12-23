@@ -6,33 +6,23 @@ use jiff::{
 };
 use rusqlite::{Row, types::Type};
 use stockstar_core::{
-    AccountingStandard, Basis, EntityKind, Figure, FilingDate, HeldFact, Isin, IsinOrigin, Period,
+    AccountingStandard, Basis, EntityKind, Figure, FilingDate, HeldFact, IsinOrigin, NewerFiling,
+    Period, ShareId, StoredFigure,
 };
 
 use crate::{Store, StoreError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompanySummary {
-    pub isin: Isin,
+    pub share: ShareId,
     pub name: String,
     pub symbol: Option<String>,
-    pub entity_kind: EntityKind,
+    /// Known only once results are imported.
+    pub entity_kind: Option<EntityKind>,
     pub filings: u32,
     /// The end of the latest period that any filing covers.
-    pub last_period_end: Date,
-}
-
-/// A figure together with everything needed to trace it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredFigure {
-    pub figure: Figure,
-    pub standard: AccountingStandard,
-    pub audited: Option<bool>,
-    pub filed: FilingDate,
-    pub version: u32,
-    pub file_name: String,
-    pub sha256: String,
-    pub fetched_at: Timestamp,
+    pub last_period_end: Option<Date>,
+    pub newer: Option<NewerFiling>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,26 +47,39 @@ impl Store {
     }
 
     /// Finds companies by exact ISIN or symbol, ignoring case. One symbol can
-    /// match two ISINs when the ISIN changed after a share split.
+    /// match two ISINs when the ISIN changed after a share split, and it can be
+    /// used both in India and in the United States.
     pub fn find_companies(&self, isin_or_symbol: &str) -> Result<Vec<CompanySummary>, StoreError> {
         self.query_companies(Some(isin_or_symbol.trim().to_ascii_uppercase()))
     }
 
     fn query_companies(&self, wanted: Option<String>) -> Result<Vec<CompanySummary>, StoreError> {
         let sql = "
-            SELECT c.isin, c.name, c.symbol, c.entity_kind, COUNT(*), MAX(f.period_end)
-            FROM company c JOIN filing f ON f.isin = c.isin
-            WHERE ?1 IS NULL OR c.isin = ?1 OR c.symbol = ?1
-            GROUP BY c.isin ORDER BY c.name, c.isin";
+            SELECT c.share, c.name, c.symbol, NULLIF(c.entity_kind, 'unknown'),
+                COUNT(f.id), MAX(f.period_end), n.form, n.period_end, n.filed_date
+            FROM company c LEFT JOIN filing f ON f.share = c.share
+            LEFT JOIN newer_filing n ON n.share = c.share
+            WHERE ?1 IS NULL OR c.share = ?1 OR c.symbol = ?1
+            GROUP BY c.share ORDER BY c.name, c.share";
         let mut statement = self.db.prepare_cached(sql)?;
         let rows = statement.query_map([wanted], |row| {
+            let form: Option<String> = row.get(6)?;
+            let newer = match form {
+                Some(form) => Some(NewerFiling {
+                    form,
+                    period_end: parsed(row, 7)?,
+                    filed: parsed(row, 8)?,
+                }),
+                None => None,
+            };
             Ok(CompanySummary {
-                isin: parsed(row, 0)?,
+                share: parsed(row, 0)?,
                 name: row.get(1)?,
                 symbol: row.get(2)?,
-                entity_kind: parsed(row, 3)?,
+                entity_kind: parsed_or_null(row, 3)?,
                 filings: row.get(4)?,
-                last_period_end: parsed(row, 5)?,
+                last_period_end: parsed_or_null(row, 5)?,
+                newer,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -85,39 +88,42 @@ impl Store {
     /// The figures in force for one company on one basis.
     ///
     /// Only the last version of each filing counts, and when several filings
-    /// report the same period the most recently filed one wins. With `as_of`,
+    /// report the same period the most recently filed one wins. The SEC takes
+    /// corrections that repeat only a part of the figures, so there an earlier
+    /// version counts for the figures that a later one leaves out. With `as_of`,
     /// filings made after that date are ignored, which gives the figures as
     /// they were known then.
     pub fn figures(
         &self,
-        isin: &Isin,
+        share: &ShareId,
         basis: Basis,
         as_of: Option<Date>,
     ) -> Result<Vec<StoredFigure>, StoreError> {
         let sql = "
             WITH known AS (
-                SELECT *, ROW_NUMBER() OVER (
+                SELECT *, accession IS NOT NULL OR ROW_NUMBER() OVER (
                     PARTITION BY period_end
                     ORDER BY filed_date DESC, COALESCE(filed_time, '') DESC, version DESC
-                ) AS place
+                ) = 1 AS counts
                 FROM filing
-                WHERE isin = ?1 AND basis = ?2 AND (?3 IS NULL OR filed_date <= ?3)
+                WHERE share = ?1 AND basis = ?2 AND (?3 IS NULL OR filed_date <= ?3)
             ), ranked AS (
                 SELECT g.metric, g.period_start, g.period_end, g.value, g.currency, g.tag,
                     k.standard, k.audited, k.filed_date, k.filed_time, k.filed_origin, k.version,
-                    s.file_name, s.sha256, s.fetched_at,
+                    k.isin_origin, COALESCE(k.accession, s.file_name), s.sha256, s.fetched_at,
                     ROW_NUMBER() OVER (
                         PARTITION BY g.metric, g.period_end, COALESCE(g.period_start, '')
-                        ORDER BY k.filed_date DESC, COALESCE(k.filed_time, '') DESC, k.id DESC
+                        ORDER BY k.filed_date DESC, COALESCE(k.filed_time, '') DESC,
+                            k.version DESC, k.id DESC
                     ) AS place
                 FROM figure g
-                JOIN known k ON k.id = g.filing_id AND k.place = 1
+                JOIN known k ON k.id = g.filing_id AND k.counts
                 JOIN source_file s ON s.id = k.source_file_id
             )
             SELECT * FROM ranked WHERE place = 1";
         let mut statement = self.db.prepare_cached(sql)?;
         let as_of = as_of.map(|d| d.to_string());
-        let rows = statement.query_map((isin.as_str(), basis.code(), as_of), |row| {
+        let rows = statement.query_map((share.as_str(), basis.code(), as_of), |row| {
             Ok(StoredFigure {
                 figure: Figure {
                     metric: parsed(row, 0)?,
@@ -130,9 +136,10 @@ impl Store {
                 audited: row.get(7)?,
                 filed: filing_date(row, 8)?,
                 version: row.get(11)?,
-                file_name: row.get(12)?,
-                sha256: row.get(13)?,
-                fetched_at: parsed(row, 14)?,
+                isin_origin: parsed(row, 12)?,
+                file_name: row.get(13)?,
+                sha256: row.get(14)?,
+                fetched_at: parsed(row, 15)?,
             })
         })?;
         let mut figures: Vec<StoredFigure> = rows.collect::<Result<_, _>>()?;
@@ -149,17 +156,17 @@ impl Store {
     }
 
     /// Every stored filing of a company, including replaced versions.
-    pub fn filings(&self, isin: &Isin) -> Result<Vec<StoredFiling>, StoreError> {
+    pub fn filings(&self, share: &ShareId) -> Result<Vec<StoredFiling>, StoreError> {
         let sql = "
             SELECT f.id, f.basis, f.standard, f.audited, f.period_start, f.period_end,
                 f.filed_date, f.filed_time, f.filed_origin, f.version, f.isin_origin,
-                s.file_name, s.sha256, s.fetched_at,
+                COALESCE(f.accession, s.file_name), s.sha256, s.fetched_at,
                 (SELECT COUNT(*) FROM figure g WHERE g.filing_id = f.id)
             FROM filing f JOIN source_file s ON s.id = f.source_file_id
-            WHERE f.isin = ?1
+            WHERE f.share = ?1
             ORDER BY f.period_end DESC, f.basis, f.version DESC";
         let mut statement = self.db.prepare_cached(sql)?;
-        let rows = statement.query_map([isin.as_str()], |row| {
+        let rows = statement.query_map([share.as_str()], |row| {
             let id: i64 = row.get(0)?;
             let filing = StoredFiling {
                 basis: parsed(row, 1)?,
@@ -210,7 +217,7 @@ fn conversion_error(index: usize, error: impl Error + Send + Sync + 'static) -> 
     rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(error))
 }
 
-fn parsed_or_null<T>(row: &Row, index: usize) -> rusqlite::Result<Option<T>>
+pub(crate) fn parsed_or_null<T>(row: &Row, index: usize) -> rusqlite::Result<Option<T>>
 where
     T: FromStr<Err: Error + Send + Sync + 'static>,
 {

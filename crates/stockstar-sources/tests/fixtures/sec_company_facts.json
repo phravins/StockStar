@@ -1,0 +1,107 @@
+{
+ "cik": 1,
+ "entityName": "Example Inc.",
+ "facts": {
+  "dei": {
+   "EntityCommonStockSharesOutstanding": {
+    "label": "x",
+    "description": "x",
+    "units": {
+     "shares": [
+      {"end": "2025-10-17", "val": 15000000000, "accn": "0000000001-25-000020", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-10-31"}
+     ]
+    }
+   }
+  },
+  "us-gaap": {
+   "Revenues": {
+    "label": "x",
+    "description": "x",
+    "units": {
+     "USD": [
+      {"start": "2025-03-30", "end": "2025-06-28", "val": 95000000000, "accn": "0000000001-25-000010", "fy": 2025, "fp": "Q3", "form": "10-Q", "filed": "2025-08-01"}
+     ]
+    }
+   },
+   "RevenueFromContractWithCustomerExcludingAssessedTax": {
+    "label": "x",
+    "description": "x",
+    "units": {
+     "USD": [
+      {"start": "2025-03-30", "end": "2025-06-28", "val": 94000000000, "accn": "0000000001-25-000010", "fy": 2025, "fp": "Q3", "form": "10-Q", "filed": "2025-08-01"},
+      {"start": "2024-09-29", "end": "2025-09-27", "val": 420000000000, "accn": "0000000001-25-000020", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-10-31"},
+      {"start": "2024-09-29", "end": "2025-09-27", "val": 420000000000, "accn": "0000000001-25-000021", "fy": 2025, "fp": "FY", "form": "8-K", "filed": "2025-11-20"}
+     ]
+    }
+   },
+   "NetIncomeLoss": {
+    "label": "x",
+    "description": "x",
+    "units": {
+     "USD": [
+      {"start": "2025-03-30", "end": "2025-06-28", "val": 23400000000, "accn": "0000000001-25-000010", "fy": 2025, "fp": "Q3", "form": "10-Q", "filed": "2025-08-01"},
+      {"start": "2025-03-30", "end": "2025-06-28", "val": 23000000000, "accn": "0000000001-25-000010", "fy": 2025, "fp": "Q3", "form": "10-Q", "filed": "2025-08-01"},
+      {"start": "2024-09-29", "end": "2025-09-27", "val": 110000000000, "accn": "0000000001-25-000020", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-10-31"},
+      {"start": "2025-08-31", "end": "2025-09-27", "val": 9000000000, "accn": "0000000001-25-000020", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-10-31"},
+      {"start": "2024-09-29", "end": "2025-09-27", "val": 110000000000, "accn": "0000000001-25-000021", "fy": 2025, "fp": "FY", "form": "8-K", "filed": "2025-11-20"}
+     ]
+    }
+   },
+   "InterestExpense": {
+    "label": "x",
+    "description": "x",
+    "units": {
+     "USD": [
+      {"start": "2024-09-29", "end": "2025-09-27", "val": 1000000, "accn": "0000000001-25-000020", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-10-31"}
+     ]
+    }
+   },
+   "EarningsPerShareDiluted": {
+    "label": "x",
+    "description": "x",
+    "units": {
+     "USD/shares": [
+      {"start": "2025-03-30", "end": "2025-06-28", "val": 1.57, "accn": "0000000001-25-000010", "fy": 2025, "fp": "Q3", "form": "10-Q", "filed": "2025-08-01"},
+      {"start": "2024-09-29", "end": "2025-09-27", "val": 7.46, "accn": "0000000001-25-000020", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-10-31"}
+     ]
+    }
+   },
+   "Assets": {
+    "label": "x",
+    "description": "x",
+    "units": {
+     "USD": [
+      {"end": "2025-09-27", "val": 360000000000, "accn": "0000000001-25-000020", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-10-31"}
+     ]
+    }
+   },
+   "LiabilitiesAndStockholdersEquity": {
+    "label": "x",
+    "description": "x",
+    "units": {
+     "USD": [
+      {"end": "2025-09-27", "val": 360000000000, "accn": "0000000001-25-000020", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-10-31"}
+     ]
+    }
+   },
+   "StockholdersEquity": {
+    "label": "x",
+    "description": "x",
+    "units": {
+     "USD": [
+      {"end": "2025-09-27", "val": 70000000000, "accn": "0000000001-25-000020", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-10-31"}
+     ]
+    }
+   },
+   "NumberOfReportableSegments": {
+    "label": "x",
+    "description": "x",
+    "units": {
+     "segment": [
+      {"start": "2024-09-29", "end": "2025-09-27", "val": 5, "accn": "0000000001-25-000020", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-10-31"}
+     ]
+    }
+   }
+  }
+ }
+}

@@ -152,20 +152,20 @@ impl ResultsFile {
     }
 
     /// Ties the file to a company and a filing date, which are taken from the
-    /// file where it has them and from the user otherwise.
+    /// file where it has them, and otherwise from what is given here.
     pub fn into_record(
         self,
         file: &LocalFile,
-        isin: Option<Isin>,
+        isin: Option<(Isin, IsinOrigin)>,
         filed: Option<Date>,
         fetched_at: Timestamp,
     ) -> Result<FilingRecord, ImportError> {
         let (isin, isin_origin) = match (self.isin, isin) {
-            (Some(in_file), Some(given)) if in_file != given => {
+            (Some(in_file), Some((given, _))) if in_file != given => {
                 return Err(ImportError::IsinMismatch { in_file, given });
             }
             (Some(in_file), _) => (in_file, IsinOrigin::Filing),
-            (None, Some(given)) => (given, IsinOrigin::User),
+            (None, Some(given)) => given,
             (None, None) => return Err(ImportError::IsinMissing),
         };
         let filed = match (filed, self.uploaded) {
@@ -190,7 +190,7 @@ impl ResultsFile {
             return Err(ImportError::FiledInFuture(filed.date));
         }
         Ok(FilingRecord {
-            isin,
+            share: isin.into(),
             isin_origin,
             company_name: self.company_name,
             symbol: self.symbol,
@@ -200,6 +200,7 @@ impl ResultsFile {
             audited: self.audited,
             period: self.period,
             filed,
+            accession: None,
             source: SourceRecord {
                 kind: SourceKind::NseFiling,
                 file_name: file.name.clone(),
@@ -487,9 +488,7 @@ fn usable_period(metric: Metric, period: Option<Period>) -> Result<Period, Strin
     match (metric.kind(), period) {
         (MetricKind::Flow | MetricKind::PerShare, Period::Duration { .. }) => Ok(period),
         (MetricKind::Balance, Period::Instant(_)) => Ok(period),
-        // Results filings print share capital beside the income statement, so
-        // it comes with a duration although it is the position at the end.
-        (MetricKind::ShareCapital, _) => Ok(Period::Instant(period.end())),
+        (MetricKind::EndOfPeriod, _) => Ok(Period::Instant(period.end())),
         (MetricKind::Balance, _) => Err(format!("it covers {period} instead of one date")),
         (_, _) => Err(format!("it is dated {period} instead of covering a period")),
     }

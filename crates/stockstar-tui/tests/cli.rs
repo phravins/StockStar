@@ -119,6 +119,37 @@ fn one_bad_file_does_not_stop_the_others() {
 }
 
 #[test]
+fn a_whole_folder_can_be_imported() {
+    let desk = Desk::new();
+    desk.file("INDAS_1_25042025183000_WEB.xml", COMPANY);
+    desk.file("holiday.xml", "<photos/>");
+    desk.file("notes.txt", "nothing");
+    let folder = desk.dir.path().to_owned();
+    let (ok, text) = desk.run(&["import"], Some(&folder));
+    assert!(ok, "{text}");
+    assert!(text.contains("2 XML files"), "{text}");
+    assert!(
+        text.contains("1 files imported, 0 were already stored, 1 are not results"),
+        "{text}"
+    );
+    let (ok, text) = desk.run(&["import"], Some(&folder));
+    assert!(
+        ok && text.contains("0 files imported, 1 were already stored"),
+        "{text}"
+    );
+
+    let (ok, text) = desk.run(&["results", "exampleind"], None);
+    assert!(ok, "{text}");
+    for part in [
+        "stored   quarter to 31 March 2025, Consolidated, filed 2025-04-25",
+        "MISSING  quarter to 31 March 2026",
+        "financial-results?symbol=EXAMPLEIND",
+    ] {
+        assert!(text.contains(part), "{part} is not in\n{text}");
+    }
+}
+
+#[test]
 fn raw_inspection_works_on_files_that_cannot_be_imported() {
     let desk = Desk::new();
     let unknown = desk.file("x.xml", &COMPANY.replace("NatureOfReport", "KindOfReport"));
@@ -132,4 +163,56 @@ fn raw_inspection_works_on_files_that_cannot_be_imported() {
     // Inspecting stores nothing.
     let (_, text) = desk.run(&["companies"], None);
     assert!(text.contains("No companies yet"), "{text}");
+}
+
+#[test]
+fn rate_says_what_is_missing() {
+    let desk = Desk::new();
+    let (ok, text) = desk.run(&["rate"], None);
+    assert!(ok && text.contains("No results are stored yet"), "{text}");
+    let filing = desk.file("INDAS_1_25042025183000_WEB.xml", COMPANY);
+    desk.run(&["import"], Some(&filing));
+    let (ok, text) = desk.run(&["rate", "exampleind"], None);
+    assert!(ok, "{text}");
+    for part in ["No rating", "3 full years in a row", "No daily prices"] {
+        assert!(text.contains(part), "{part} is not in\n{text}");
+    }
+    let (ok, text) = desk.run(&["rate"], None);
+    assert!(ok && text.contains("no rating"), "{text}");
+}
+
+#[test]
+fn export_writes_the_files_that_were_asked_for() {
+    let desk = Desk::new();
+    let filing = desk.file("INDAS_1_25042025183000_WEB.xml", COMPANY);
+    desk.run(&["import"], Some(&filing));
+    let folder = desk.dir.path().join("files/of today");
+    let names = || {
+        let mut names: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        // The day is that of the test.
+        let cut = |name: &String| name.replace(char::is_numeric, "").replace("---", "-");
+        names.iter().map(cut).collect::<Vec<_>>()
+    };
+    let export = ["export", "exampleind", "--offline", "--to"];
+    let to = folder.to_str().unwrap();
+    let (ok, text) = desk.run(&[&export[..], &[to, "--format", "pdf"]].concat(), None);
+    assert!(ok, "{text}");
+    assert_eq!(names(), ["EXAMPLEIND-.pdf"]);
+    let (ok, text) = desk.run(&[&export[..], &[to]].concat(), None);
+    assert!(ok && text.contains("Example Industries"), "{text}");
+    assert_eq!(
+        names(),
+        [
+            "EXAMPLEIND--rating.csv",
+            "EXAMPLEIND--results.csv",
+            "EXAMPLEIND-.pdf",
+            "EXAMPLEIND-.xlsx"
+        ]
+    );
+    let (ok, text) = desk.run(&["export", "UNKNOWN", "--offline", "--to", to], None);
+    assert!(!ok && text.contains("is not stored"), "{text}");
 }

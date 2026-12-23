@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/stockstar-core",
+    "crates/stockstar-export",
     "crates/stockstar-sources",
     "crates/stockstar-store",
     "crates/stockstar-tui",
@@ -16,22 +17,29 @@ publish = false
 
 [workspace.dependencies]
 stockstar-core = { path = "crates/stockstar-core" }
+stockstar-export = { path = "crates/stockstar-export" }
 stockstar-sources = { path = "crates/stockstar-sources" }
 stockstar-store = { path = "crates/stockstar-store" }
 
 anyhow = "1.0.105"
 jiff = { version = "1.1", default-features = false, features = ["std"] }
+calamine = "0.40"
 clap = { version = "4.6", features = ["derive", "env"] }
+csv = "1.4"
 directories = "6.0"
+flate2 = "1.1"
 governor = { version = "0.10", default-features = false, features = ["std"] }
+krilla = { version = "0.8.2", default-features = false }
 proptest = "1"
 quick-xml = "0.43"
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "rustls"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rust_decimal = { version = "1.43", default-features = false, features = ["serde", "std"] }
+rust_xlsxwriter = { version = "0.107", features = ["jiff", "rust_decimal"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 sha2 = "0.11"
+skrifa = "0.42"
 tempfile = "3.27"
 thiserror = "2.0"
 tokio = { version = "1.55", features = ["macros", "rt", "sync", "time"] }

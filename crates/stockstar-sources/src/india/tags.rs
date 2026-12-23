@@ -60,33 +60,21 @@ impl FromStr for ResultsForm {
     }
 }
 
-const IND_AS: u8 = ResultsForm::IndAs.bit() | ResultsForm::NbfcIndAs.bit();
+const COMPANY: u8 = ResultsForm::IndAs.bit();
+const IND_AS: u8 = COMPANY | ResultsForm::NbfcIndAs.bit();
 const BANK: u8 = ResultsForm::Banking.bit();
 const OLD: u8 = ResultsForm::NonIndAs.bit();
 const ALL: u8 = IND_AS | BANK | OLD;
 
 /// Tag names, without prefix, and the forms in which each one applies.
 ///
-/// A wrong name here cannot produce a wrong figure: the metric stays missing
-/// and the real tag shows up as unmapped in `stockstar inspect`.
+/// Checked name by name against the SEBI tag lists of 31 January 2025 for each
+/// form, as packaged in the public-domain project jugaad-xbrl 0.6.0. A wrong
+/// name could not produce a wrong figure: the metric stays missing and the real
+/// tag shows up as unmapped in `stockstar inspect`.
 const TAGS: &[(&str, Metric, u8)] = &[
-    // Named in public descriptions of the filing format.
     ("RevenueFromOperations", Metric::Revenue, IND_AS | OLD),
     ("InterestEarned", Metric::InterestEarned, BANK),
-    ("ProfitBeforeTax", Metric::ProfitBeforeTax, IND_AS | OLD),
-    ("ProfitLossForPeriod", Metric::NetProfit, IND_AS),
-    ("ProfitLossForThePeriod", Metric::NetProfit, BANK | OLD),
-    (
-        "BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations",
-        Metric::BasicEps,
-        IND_AS,
-    ),
-    ("Assets", Metric::TotalAssets, ALL),
-    ("Equity", Metric::TotalEquity, IND_AS),
-    ("ShareholdersFunds", Metric::TotalEquity, OLD),
-    ("Deposits", Metric::Deposits, BANK),
-    ("Advances", Metric::Advances, BANK),
-    // Not yet confirmed against a real filing.
     ("InterestExpended", Metric::InterestExpended, BANK),
     ("OtherIncome", Metric::OtherIncome, ALL),
     ("Income", Metric::TotalIncome, ALL),
@@ -94,33 +82,81 @@ const TAGS: &[(&str, Metric, u8)] = &[
     (
         "DepreciationDepletionAndAmortisationExpense",
         Metric::Depreciation,
-        IND_AS | OLD,
+        IND_AS,
+    ),
+    (
+        "DepreciationAndAmortisationExpense",
+        Metric::Depreciation,
+        OLD,
     ),
     ("Expenses", Metric::TotalExpenses, IND_AS | OLD),
+    ("ProfitBeforeTax", Metric::ProfitBeforeTax, IND_AS | OLD),
+    (
+        "ProfitLossFromOrdinaryActivitiesBeforeTax",
+        Metric::ProfitBeforeTax,
+        BANK,
+    ),
     ("TaxExpense", Metric::TaxExpense, ALL),
+    ("ProfitLossForPeriod", Metric::NetProfit, IND_AS),
+    ("ProfitLossForThePeriod", Metric::NetProfit, BANK | OLD),
     (
         "ProfitOrLossAttributableToOwnersOfParent",
         Metric::NetProfitOwners,
         IND_AS,
     ),
     (
+        "ProfitLossAfterTaxesMinorityInterestAndShareOfProfitLossOfAssociates",
+        Metric::NetProfitOwners,
+        BANK,
+    ),
+    (
+        "BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations",
+        Metric::BasicEps,
+        IND_AS | OLD,
+    ),
+    (
+        "BasicEarningsPerShareAfterExtraordinaryItems",
+        Metric::BasicEps,
+        BANK,
+    ),
+    (
         "DilutedEarningsLossPerShareFromContinuingAndDiscontinuedOperations",
         Metric::DilutedEps,
-        IND_AS,
+        IND_AS | OLD,
     ),
+    (
+        "DilutedEarningsPerShareAfterExtraordinaryItems",
+        Metric::DilutedEps,
+        BANK,
+    ),
+    ("Assets", Metric::TotalAssets, ALL),
+    ("Equity", Metric::TotalEquity, IND_AS),
+    ("ShareholdersFunds", Metric::TotalEquity, OLD),
     (
         "EquityAttributableToOwnersOfParent",
         Metric::EquityOwners,
         IND_AS,
     ),
+    ("ReservesAndSurplus", Metric::ReservesAndSurplus, BANK | OLD),
     ("Liabilities", Metric::TotalLiabilities, IND_AS),
     (
         "EquityAndLiabilities",
         Metric::EquityAndLiabilities,
         IND_AS | OLD,
     ),
-    ("BorrowingsNoncurrent", Metric::BorrowingsNonCurrent, IND_AS),
-    ("BorrowingsCurrent", Metric::BorrowingsCurrent, IND_AS),
+    ("CapitalAndLiabilities", Metric::EquityAndLiabilities, BANK),
+    (
+        "BorrowingsNoncurrent",
+        Metric::BorrowingsNonCurrent,
+        COMPANY,
+    ),
+    ("BorrowingsCurrent", Metric::BorrowingsCurrent, COMPANY),
+    ("LongTermBorrowings", Metric::BorrowingsNonCurrent, OLD),
+    ("ShortTermBorrowings", Metric::BorrowingsCurrent, OLD),
+    ("Deposits", Metric::Deposits, BANK),
+    ("Advances", Metric::Advances, BANK),
+    ("GrossNonPerformingAssets", Metric::GrossBadLoans, BANK),
+    ("NonPerformingAssets", Metric::NetBadLoans, BANK),
     ("PaidUpValueOfEquityShareCapital", Metric::PaidUpEquity, ALL),
     ("FaceValueOfEquityShareCapital", Metric::FaceValue, ALL),
     (

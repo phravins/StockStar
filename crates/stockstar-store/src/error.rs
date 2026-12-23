@@ -1,4 +1,4 @@
-use stockstar_core::Isin;
+use stockstar_core::ShareId;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -16,7 +16,7 @@ pub enum StoreError {
     )]
     SymbolHasOtherIsin {
         symbol: String,
-        stored: Isin,
-        given: Isin,
+        stored: ShareId,
+        given: ShareId,
     },
 }

@@ -97,7 +97,7 @@ fn reads_a_bank_filing_with_a_loss() {
     assert_eq!(results.figures.len(), 2);
 
     let file = file("bank.xml", BANK);
-    let isin = "INE0TESTB012".parse().ok();
+    let isin = Some(("INE0TESTB012".parse().unwrap(), IsinOrigin::User));
     let record = results
         .into_record(&file, isin, Some(date("2024-07-20")), now())
         .unwrap();
@@ -105,6 +105,36 @@ fn reads_a_bank_filing_with_a_loss() {
     assert_eq!(record.standard, AccountingStandard::IndianGaap);
     assert_eq!(record.isin_origin, IsinOrigin::User);
     assert_eq!(record.filed.origin, DateOrigin::User);
+}
+
+/// What only banks state: reserves in place of one equity figure, and bad loans
+/// that are dated with the whole period although they are a position at its end.
+#[test]
+fn reads_the_balance_sheet_of_a_bank() {
+    let extra = r#"
+  <context id="OneI">
+    <entity><identifier scheme="http://www.example.com">999002</identifier></entity>
+    <period><instant>2024-06-30</instant></period>
+  </context>
+  <in-bse-fin:CapitalAndLiabilities contextRef="OneI" unitRef="INR">900</in-bse-fin:CapitalAndLiabilities>
+  <in-bse-fin:ReservesAndSurplus contextRef="OneI" unitRef="INR">80</in-bse-fin:ReservesAndSurplus>
+  <in-bse-fin:GrossNonPerformingAssets contextRef="OneD" unitRef="INR">12</in-bse-fin:GrossNonPerformingAssets>
+  <in-bse-fin:NonPerformingAssets contextRef="OneD" unitRef="INR">5</in-bse-fin:NonPerformingAssets>
+  <in-bse-fin:NonPerformingAssets contextRef="FourD" unitRef="INR">5</in-bse-fin:NonPerformingAssets>
+</xbrl>"#;
+    let text = BANK.replace("</xbrl>", extra);
+    let results = ResultsFile::parse(&file("bank.xml", &text), None).unwrap();
+    assert_eq!(results.held, []);
+    let expected = [
+        (Metric::EquityAndLiabilities, "900"),
+        (Metric::ReservesAndSurplus, "80"),
+        (Metric::GrossBadLoans, "12"),
+        (Metric::NetBadLoans, "5"),
+    ];
+    for (metric, amount) in expected {
+        let found = value(&results, metric, "2024-06-30");
+        assert_eq!(found.as_deref(), Some(amount), "{metric}");
+    }
 }
 
 #[test]
@@ -224,14 +254,14 @@ fn identity_and_dates_are_checked() {
     let source = file(COMPANY_FILE, COMPANY);
     let results = parse(COMPANY).unwrap();
     let record = |isin: Option<&str>, filed: Option<&str>| {
-        let isin = isin.map(|i| i.parse().unwrap());
+        let isin = isin.map(|i| (i.parse().unwrap(), IsinOrigin::User));
         results
             .clone()
             .into_record(&source, isin, filed.map(date), now())
     };
 
     let good = record(None, None).unwrap();
-    assert_eq!(good.isin.as_str(), "INE0SYNTH010");
+    assert_eq!(good.share.as_str(), "INE0SYNTH010");
     assert_eq!(good.isin_origin, IsinOrigin::Filing);
     assert_eq!(good.filed.date, date("2025-04-25"));
     assert_eq!(good.filed.origin, DateOrigin::FileName);
@@ -255,7 +285,8 @@ fn identity_and_dates_are_checked() {
     let results = ResultsFile::parse(&source, None).unwrap();
     let no_isin = results.clone().into_record(&source, None, None, now());
     assert_eq!(no_isin.unwrap_err(), ImportError::IsinMissing);
-    let no_date = results.into_record(&source, "INE0SYNTH010".parse().ok(), None, now());
+    let given = Some(("INE0SYNTH010".parse().unwrap(), IsinOrigin::User));
+    let no_date = results.into_record(&source, given, None, now());
     assert_eq!(no_date.unwrap_err(), ImportError::FilingDateMissing);
 }
 

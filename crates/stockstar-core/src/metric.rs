@@ -13,8 +13,9 @@ pub enum MetricKind {
     Balance,
     /// Money per share over a duration.
     PerShare,
-    /// The face value or the paid-up capital of the shares at one date.
-    ShareCapital,
+    /// The position at the end of a period, which filings print beside the
+    /// income statement and so date with the whole period.
+    EndOfPeriod,
 }
 
 macro_rules! metrics {
@@ -54,6 +55,9 @@ metrics! {
     FinanceCosts, "finance_costs", "Finance costs", Flow;
     Depreciation, "depreciation", "Depreciation and amortisation", Flow;
     TotalExpenses, "total_expenses", "Total expenses", Flow;
+    /// Revenue less the cost of what was sold. Results in India leave it out.
+    GrossProfit, "gross_profit", "Gross profit", Flow;
+    OperatingProfit, "operating_profit", "Operating profit", Flow;
     ProfitBeforeTax, "profit_before_tax", "Profit before tax", Flow;
     TaxExpense, "tax_expense", "Tax expense", Flow;
     /// Includes the share that belongs to minority holders.
@@ -67,13 +71,19 @@ metrics! {
     EquityOwners, "equity_owners", "Equity, owners of parent", Balance;
     TotalLiabilities, "total_liabilities", "Total liabilities", Balance;
     EquityAndLiabilities, "equity_and_liabilities", "Equity and liabilities", Balance;
+    /// Banks report this in place of a single equity figure.
+    ReservesAndSurplus, "reserves_and_surplus", "Reserves and surplus", Balance;
     BorrowingsNonCurrent, "borrowings_non_current", "Borrowings, non-current", Balance;
     BorrowingsCurrent, "borrowings_current", "Borrowings, current", Balance;
     Deposits, "deposits", "Deposits", Balance;
     Advances, "advances", "Advances", Balance;
+    /// Loans on which payments have stopped (non-performing assets).
+    GrossBadLoans, "gross_npa", "Gross NPA", EndOfPeriod;
+    /// The same loans after the provisions made for them.
+    NetBadLoans, "net_npa", "Net NPA", EndOfPeriod;
     /// Face value times the number of shares.
-    PaidUpEquity, "paid_up_equity", "Paid-up equity share capital", ShareCapital;
-    FaceValue, "face_value", "Face value per share", ShareCapital;
+    PaidUpEquity, "paid_up_equity", "Paid-up equity share capital", EndOfPeriod;
+    FaceValue, "face_value", "Face value per share", EndOfPeriod;
     CashFromOperations, "cash_from_operations", "Cash from operating activities", Flow;
 }
 

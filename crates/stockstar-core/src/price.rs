@@ -3,7 +3,7 @@ use rust_decimal::Decimal;
 
 use crate::SourceKind;
 
-/// One trading day of a share, in rupees per share.
+/// One trading day of a share, in the currency of its market.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DailyBar {
     pub day: Date,
@@ -33,6 +33,15 @@ impl DailyBar {
     pub fn same_prices(&self, other: &Self) -> bool {
         (self.day, self.open, self.high, self.low, self.close)
             == (other.day, other.open, other.high, other.low, other.close)
+    }
+
+    /// Whether `now`, the same day fetched again, is on a different scale, as
+    /// after a bonus. Even a bonus of one share for twenty moves past prices by
+    /// almost 5%; a corrected close moves by far less than 2%.
+    pub fn is_rescaled(&self, now: &Self) -> bool {
+        let limit = Decimal::new(2, 2);
+        let moved = |ratio: Decimal| (ratio - Decimal::ONE).abs() > limit;
+        now.close.checked_div(self.close).is_none_or(moved)
     }
 }
 
@@ -88,5 +97,13 @@ mod tests {
         ] {
             assert!(bad.problem().is_some(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_new_scale_is_not_a_correction() {
+        let stored = bar(1000, 1000, 1000, 1000);
+        assert!(!stored.is_rescaled(&bar(1000, 1010, 990, 1010)));
+        assert!(stored.is_rescaled(&bar(500, 500, 500, 500)));
+        assert!(stored.is_rescaled(&bar(952, 952, 952, 952)));
     }
 }

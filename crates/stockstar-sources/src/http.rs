@@ -1,0 +1,130 @@
+//! What all adapters that use the network share: a limit on the number of
+//! requests, a limit on the size of answers, and a second try when a source is
+//! busy.
+
+use std::{num::NonZeroU32, time::Duration};
+
+use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
+use reqwest::{Client, Response, StatusCode, Url, header::ACCEPT, redirect::Policy};
+
+const ATTEMPTS: u32 = 4;
+
+/// Names the program and nothing about its user.
+const USER_AGENT: &str = concat!("stock-research-tool/", env!("CARGO_PKG_VERSION"));
+
+pub(crate) struct Http {
+    client: Client,
+    limit: DefaultDirectRateLimiter,
+    first_wait: Duration,
+}
+
+/// How fast and how patiently to ask.
+pub(crate) struct Pace {
+    /// The time between two requests.
+    pub gap: Duration,
+    /// How many may go out without waiting, after a while without any.
+    pub at_once: NonZeroU32,
+    /// The longest time for one answer.
+    pub timeout: Duration,
+    /// The wait before the second try, which then doubles.
+    pub first_wait: Duration,
+}
+
+impl Pace {
+    /// For a stand-in on this computer.
+    pub fn for_tests(gap: Duration) -> Self {
+        Self {
+            gap,
+            at_once: NonZeroU32::MIN,
+            timeout: Duration::from_secs(10),
+            first_wait: Duration::from_millis(1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HttpError {
+    /// The source is busy or broken (HTTP status).
+    Unavailable(u16),
+    Network(String),
+    TooLarge,
+}
+
+impl Http {
+    /// Only a stand-in on this computer may be asked without HTTPS.
+    pub fn new(base: &Url, pace: &Pace) -> Result<Self, HttpError> {
+        let is_this_computer = base.host_str() == Some("127.0.0.1");
+        let client = Client::builder()
+            .https_only(!is_this_computer)
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(pace.timeout)
+            .user_agent(USER_AGENT)
+            .build()
+            .map_err(network)?;
+        let quota = Quota::with_period(pace.gap).unwrap_or(Quota::per_second(NonZeroU32::MIN));
+        Ok(Self {
+            client,
+            limit: RateLimiter::direct(quota.allow_burst(pace.at_once)),
+            first_wait: pace.first_wait,
+        })
+    }
+
+    /// Gives the status and the body. Asks again, waiting longer each time,
+    /// while the source is busy or out of reach.
+    pub async fn get(&self, url: Url, largest: usize) -> Result<(StatusCode, Vec<u8>), HttpError> {
+        let mut wait = self.first_wait;
+        for _ in 1..ATTEMPTS {
+            match self.get_once(url.clone(), largest).await {
+                Err(HttpError::Unavailable(_) | HttpError::Network(_)) => {
+                    tokio::time::sleep(wait).await;
+                }
+                done => return done,
+            }
+            wait *= 2;
+        }
+        self.get_once(url, largest).await
+    }
+
+    async fn get_once(&self, url: Url, largest: usize) -> Result<(StatusCode, Vec<u8>), HttpError> {
+        self.limit.until_ready().await;
+        let request = self.client.get(url).header(ACCEPT, "application/json");
+        let response = request.send().await.map_err(network)?;
+        let status = response.status();
+        let body = read_body(response, largest).await?;
+        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            return Err(HttpError::Unavailable(status.as_u16()));
+        }
+        Ok((status, body))
+    }
+}
+
+async fn read_body(mut response: Response, largest: usize) -> Result<Vec<u8>, HttpError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network)? {
+        if body.len() + chunk.len() > largest {
+            return Err(HttpError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// The error with its causes, which say what really went wrong. The address is
+/// left out, because it can be very long.
+fn network(error: reqwest::Error) -> HttpError {
+    let error = error.without_url();
+    let mut text = error.to_string();
+    let mut cause = std::error::Error::source(&error);
+    while let Some(inner) = cause {
+        text = format!("{text}: {inner}");
+        cause = inner.source();
+    }
+    HttpError::Network(text)
+}
+
+/// Says where JSON could not be read, but not what stands there.
+pub(crate) fn json_place(error: &serde_json::Error) -> String {
+    let (line, column, kind) = (error.line(), error.column(), error.classify());
+    format!("line {line}, column {column}: {kind:?}")
+}

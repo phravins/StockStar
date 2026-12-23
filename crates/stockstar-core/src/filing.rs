@@ -5,10 +5,9 @@ use jiff::{
     civil::{Date, Time},
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{Isin, Metric, Period, clean_text};
+use crate::{Metric, Period, ShareId, clean_text};
 
 /// A stored or typed code that StockStar does not know.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -31,7 +30,7 @@ impl UnknownCode {
 macro_rules! coded_enum {
     ($(#[$meta:meta])* $name:ident, $what:literal { $($(#[$doc:meta])* $variant:ident = $code:literal, $label:literal;)* }) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
         #[serde(try_from = "String", into = "&'static str")]
         pub enum $name { $($(#[$doc])* $variant,)* }
 
@@ -48,26 +47,26 @@ macro_rules! coded_enum {
             }
         }
 
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.pad(self.label())
             }
         }
 
-        impl FromStr for $name {
-            type Err = UnknownCode;
+        impl std::str::FromStr for $name {
+            type Err = $crate::UnknownCode;
 
             fn from_str(raw: &str) -> Result<Self, Self::Err> {
                 Self::ALL
                     .iter()
                     .copied()
                     .find(|v| v.code() == raw)
-                    .ok_or_else(|| UnknownCode::new($what, raw))
+                    .ok_or_else(|| $crate::UnknownCode::new($what, raw))
             }
         }
 
         impl TryFrom<String> for $name {
-            type Error = UnknownCode;
+            type Error = $crate::UnknownCode;
 
             fn try_from(value: String) -> Result<Self, Self::Error> {
                 value.parse()
@@ -81,6 +80,7 @@ macro_rules! coded_enum {
         }
     };
 }
+pub(crate) use coded_enum;
 
 coded_enum! {
     /// Whether figures cover the company alone or the whole group. The two
@@ -113,8 +113,12 @@ coded_enum! {
 
 coded_enum! {
     SourceKind, "source" {
-        NseFiling = "nse_filing", "Company filing on NSE";
+        NseFiling = "nse_filing", "Company filing";
         UpstoxApi = "upstox_api", "Upstox";
+        /// The prices of BSE, used for shares that trade only there.
+        UpstoxBse = "upstox_bse", "Upstox, BSE";
+        SecEdgar = "sec_edgar", "SEC EDGAR";
+        DoltHub = "dolthub", "DoltHub";
     }
 }
 
@@ -123,15 +127,21 @@ coded_enum! {
     DateOrigin, "date origin" {
         User = "user", "entered by you";
         FileName = "file_name", "read from the file name";
+        Source = "source", "stated by the source";
     }
 }
 
 coded_enum! {
     /// How the ISIN became known. Only `Filing` proves that the file itself
-    /// names the company.
+    /// names the share.
     IsinOrigin, "ISIN origin" {
         Filing = "filing", "stated in the filing";
+        /// The share has had a new ISIN since, as after a split.
+        Former = "former", "new since the filing, which states the former one";
+        Listing = "listing", "looked up by the symbol in the filing";
         User = "user", "entered by you";
+        /// In the United States a share is known by its symbol, not its ISIN.
+        Registrant = "registrant", "looked up by the symbol at the SEC";
     }
 }
 
@@ -141,6 +151,7 @@ pub struct Currency([u8; 3]);
 
 impl Currency {
     pub const INR: Self = Self(*b"INR");
+    pub const USD: Self = Self(*b"USD");
 
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.0).unwrap_or("???")
@@ -184,7 +195,8 @@ pub struct SourceRecord {
     pub fetched_at: Timestamp,
 }
 
-/// One number from a filing, in full units: rupees, not lakhs or crores.
+/// One number from a filing, in full units: rupees or dollars, not crores or
+/// millions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Figure {
     pub metric: Metric,
@@ -193,6 +205,20 @@ pub struct Figure {
     pub currency: Currency,
     /// The tag the value was read from, kept so it can be found in the file.
     pub tag: String,
+}
+
+/// A figure together with everything needed to trace it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFigure {
+    pub figure: Figure,
+    pub standard: AccountingStandard,
+    pub audited: Option<bool>,
+    pub filed: FilingDate,
+    pub isin_origin: IsinOrigin,
+    pub version: u32,
+    pub file_name: String,
+    pub sha256: String,
+    pub fetched_at: Timestamp,
 }
 
 /// A value that was found but could not be used safely. It is kept with its
@@ -207,7 +233,7 @@ pub struct HeldFact {
 /// A parsed filing, ready to store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilingRecord {
-    pub isin: Isin,
+    pub share: ShareId,
     pub isin_origin: IsinOrigin,
     pub company_name: String,
     pub symbol: Option<String>,
@@ -218,9 +244,32 @@ pub struct FilingRecord {
     /// The period the filing reports on, usually one quarter.
     pub period: Period,
     pub filed: FilingDate,
+    /// The number of the filing, when one file holds many of them.
+    pub accession: Option<String>,
     pub source: SourceRecord,
     pub figures: Vec<Figure>,
     pub held: Vec<HeldFact>,
+}
+
+/// The latest results of a company, if they are filed but their figures are not
+/// in the data of the source. All figures there are then older than these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewerFiling {
+    /// The name of the form, for example 20-F.
+    pub form: String,
+    pub period_end: Date,
+    pub filed: Date,
+}
+
+impl fmt::Display for NewerFiling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "newer results to {}, filed {} as form {}, are at the SEC, but its open data does not \
+             have their figures yet",
+            self.period_end, self.filed, self.form
+        )
+    }
 }
 
 #[cfg(test)]

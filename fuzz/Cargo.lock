@@ -1485,6 +1485,7 @@ dependencies = [
 name = "stockstar-sources"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "governor",
  "jiff",
  "quick-xml",

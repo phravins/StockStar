@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 stockstar-core.workspace = true
+flate2.workspace = true
 governor.workspace = true
 jiff.workspace = true
 quick-xml.workspace = true

@@ -1,19 +1,26 @@
 use std::{num::NonZeroU32, time::Duration};
 
-use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use jiff::{Timestamp, ToSpan, civil::Date};
-use reqwest::{Client, Response, StatusCode, Url, header::ACCEPT, redirect::Policy};
+use reqwest::Url;
 use serde::Deserialize;
-use stockstar_core::{Isin, PriceFetch, SourceKind, clean_text};
+use stockstar_core::{Isin, Listing, PriceFetch, SourceKind, clean_text};
 
-use super::{UpstoxError, candles::Candles};
-use crate::local_file::sha256_hex;
+use super::{UpstoxError, candles::Candles, shares};
+use crate::{
+    http::{Http, Pace, json_place},
+    local_file::sha256_hex,
+};
 
 const API: &str = "https://api.upstox.com";
+const LISTS: &str = "https://assets.upstox.com";
 
 /// Upstox allows 50 requests a second, 500 a minute and 2000 in half an hour.
-/// One a second stays inside all three.
+/// One a second stays inside all three, also when some are sent at once first.
 const GAP: Duration = Duration::from_secs(1);
+const AT_ONCE: NonZeroU32 = NonZeroU32::MIN.saturating_add(19);
+
+/// There are several thousand shares on each exchange.
+const FEWEST_SHARES: usize = 1000;
 
 /// The longest range that one request for daily prices may cover.
 const PAGE_YEARS: i32 = 10;
@@ -21,7 +28,8 @@ const PAGE_YEARS: i32 = 10;
 /// Many times larger than ten years of daily prices.
 const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 
-const ATTEMPTS: u32 = 4;
+/// Many times larger than a packed list of shares.
+const MAX_LIST_BYTES: usize = 64 * 1024 * 1024;
 
 /// What Upstox answers for an ISIN that it does not list.
 const UNKNOWN_SHARE: &str = "UDAPI100011";
@@ -29,10 +37,16 @@ const UNKNOWN_SHARE: &str = "UDAPI100011";
 /// The connection to Upstox. It holds the rate limit, so use one for the whole
 /// program.
 pub struct Upstox {
-    http: Client,
+    http: Http,
     base: Url,
-    limit: DefaultDirectRateLimiter,
-    first_wait: Duration,
+    lists: Url,
+    fewest_shares: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exchange {
+    Nse,
+    Bse,
 }
 
 #[derive(Deserialize)]
@@ -54,42 +68,82 @@ struct Problem {
 
 impl Upstox {
     pub fn new() -> Result<Self, UpstoxError> {
-        Self::connect(API, GAP, Duration::from_secs(1))
+        let pace = Pace {
+            gap: GAP,
+            at_once: AT_ONCE,
+            timeout: Duration::from_secs(60),
+            first_wait: Duration::from_secs(1),
+        };
+        let mut upstox = Self::connect(API, LISTS, &pace)?;
+        upstox.fewest_shares = FEWEST_SHARES;
+        Ok(upstox)
     }
 
     /// Talks to a stand-in for Upstox on this computer, for tests. Any other
     /// address must use HTTPS.
     pub fn for_tests(base: &str, gap: Duration) -> Result<Self, UpstoxError> {
-        Self::connect(base, gap, Duration::from_millis(1))
+        Self::connect(base, base, &Pace::for_tests(gap))
     }
 
-    fn connect(base: &str, gap: Duration, first_wait: Duration) -> Result<Self, UpstoxError> {
-        let base = Url::parse(base).map_err(|e| UpstoxError::Network(e.to_string()))?;
-        let is_this_computer = base.host_str() == Some("127.0.0.1");
-        let http = Client::builder()
-            .https_only(!is_this_computer)
-            .redirect(Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
-            .user_agent(concat!("stockstar/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(UpstoxError::network)?;
-        // One at a time and evenly spaced, so that there are never bursts.
-        let quota = Quota::with_period(gap).unwrap_or(Quota::per_second(NonZeroU32::MIN));
-        let limit = RateLimiter::direct(quota.allow_burst(NonZeroU32::MIN));
+    fn connect(base: &str, lists: &str, pace: &Pace) -> Result<Self, UpstoxError> {
+        let parse = |raw| Url::parse(raw).map_err(|e| UpstoxError::Network(e.to_string()));
+        let base = parse(base)?;
         Ok(Self {
-            http,
+            http: Http::new(&base, pace)?,
             base,
-            limit,
-            first_wait,
+            lists: parse(lists)?,
+            fewest_shares: 0,
         })
     }
 
-    /// Daily prices on NSE from the first to the last day, both included, with
-    /// one result for each request that was needed.
+    /// Every ordinary share on NSE and BSE.
+    pub async fn shares(&self) -> Result<Vec<Listing>, UpstoxError> {
+        let (nse, bse) = tokio::try_join!(self.list("NSE"), self.list("BSE"))?;
+        shares::india(&nse, &bse, self.fewest_shares)
+    }
+
+    /// The shares of companies that are listed in the United States.
+    pub async fn us_shares(&self) -> Result<Vec<Listing>, UpstoxError> {
+        shares::united_states(&self.list("US").await?, self.fewest_shares)
+    }
+
+    async fn list(&self, exchange: &str) -> Result<Vec<u8>, UpstoxError> {
+        let path = format!("/market-quote/instruments/exchange/{exchange}.json.gz");
+        self.get(join(&self.lists, &path)?, MAX_LIST_BYTES).await
+    }
+
+    /// The days from the first to the last one on which the market was open,
+    /// which are the days with a value of its main index.
+    pub async fn market_days(&self, first: Date, last: Date) -> Result<Vec<Date>, UpstoxError> {
+        let index = "NSE_INDEX%7CNifty%2050";
+        let fetches = self
+            .daily(index, SourceKind::UpstoxApi, first, last)
+            .await?;
+        let bars = fetches.iter().flat_map(|fetch| &fetch.bars);
+        Ok(bars.map(|bar| bar.day).collect())
+    }
+
+    /// Daily prices from the first to the last day, both included, with one
+    /// result for each request that was needed.
     pub async fn daily_prices(
         &self,
+        exchange: Exchange,
         isin: &Isin,
+        first: Date,
+        last: Date,
+    ) -> Result<Vec<PriceFetch>, UpstoxError> {
+        // %7C is a "|".
+        let (key, source) = match exchange {
+            Exchange::Nse => (format!("NSE_EQ%7C{isin}"), SourceKind::UpstoxApi),
+            Exchange::Bse => (format!("BSE_EQ%7C{isin}"), SourceKind::UpstoxBse),
+        };
+        self.daily(&key, source, first, last).await
+    }
+
+    async fn daily(
+        &self,
+        key: &str,
+        source: SourceKind,
         first: Date,
         last: Date,
     ) -> Result<Vec<PriceFetch>, UpstoxError> {
@@ -98,7 +152,8 @@ impl Upstox {
         while from <= last {
             let next = from.saturating_add(PAGE_YEARS.years());
             let to = next.yesterday().unwrap_or(last).min(last);
-            fetches.push(self.page(isin, from, to).await?);
+            let page = self.page(key, from, to).await?;
+            fetches.push(PriceFetch { source, ..page });
             if next <= from {
                 break;
             }
@@ -107,19 +162,15 @@ impl Upstox {
         Ok(fetches)
     }
 
-    async fn page(&self, isin: &Isin, first: Date, last: Date) -> Result<PriceFetch, UpstoxError> {
-        // The last day comes before the first one, and %7C is a "|".
-        let path = format!("/v3/historical-candle/NSE_EQ%7C{isin}/days/1/{last}/{first}");
-        let url = self
-            .base
-            .join(&path)
-            .map_err(|e| UpstoxError::Network(e.to_string()))?;
-        let body = self.get(url).await?;
+    async fn page(&self, key: &str, first: Date, last: Date) -> Result<PriceFetch, UpstoxError> {
+        // The last day comes before the first one.
+        let path = format!("/v3/historical-candle/{key}/days/1/{last}/{first}");
+        let body = self
+            .get(join(&self.base, &path)?, MAX_RESPONSE_BYTES)
+            .await?;
         // The error names a place and a type, but not the content.
-        let candles: Success<Candles> = serde_json::from_slice(&body).map_err(|e| {
-            let (line, column, kind) = (e.line(), e.column(), e.classify());
-            UpstoxError::BadResponse(format!("line {line}, column {column}: {kind:?}"))
-        })?;
+        let candles: Success<Candles> =
+            serde_json::from_slice(&body).map_err(|e| UpstoxError::BadResponse(json_place(&e)))?;
         let (bars, held) = candles.data.into_bars(first, last)?;
         Ok(PriceFetch {
             source: SourceKind::UpstoxApi,
@@ -133,31 +184,10 @@ impl Upstox {
         })
     }
 
-    /// Asks again, waiting longer each time, while Upstox is busy or out of
-    /// reach.
-    async fn get(&self, url: Url) -> Result<Vec<u8>, UpstoxError> {
-        let mut wait = self.first_wait;
-        for _ in 1..ATTEMPTS {
-            match self.get_once(url.clone()).await {
-                Err(error) if error.is_passing() => tokio::time::sleep(wait).await,
-                done => return done,
-            }
-            wait *= 2;
-        }
-        self.get_once(url).await
-    }
-
-    async fn get_once(&self, url: Url) -> Result<Vec<u8>, UpstoxError> {
-        self.limit.until_ready().await;
-        let request = self.http.get(url).header(ACCEPT, "application/json");
-        let response = request.send().await.map_err(UpstoxError::network)?;
-        let status = response.status();
-        let body = read_body(response).await?;
+    async fn get(&self, url: Url, largest: usize) -> Result<Vec<u8>, UpstoxError> {
+        let (status, body) = self.http.get(url, largest).await?;
         if status.is_success() {
             return Ok(body);
-        }
-        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-            return Err(UpstoxError::Unavailable(status.as_u16()));
         }
         let failure = serde_json::from_slice::<Failure>(&body).ok();
         match failure.and_then(|failure| failure.errors.into_iter().next()) {
@@ -171,13 +201,7 @@ impl Upstox {
     }
 }
 
-async fn read_body(mut response: Response) -> Result<Vec<u8>, UpstoxError> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(UpstoxError::network)? {
-        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err(UpstoxError::BadResponse("it is too large".to_owned()));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+fn join(base: &Url, path: &str) -> Result<Url, UpstoxError> {
+    base.join(path)
+        .map_err(|e| UpstoxError::Network(e.to_string()))
 }
