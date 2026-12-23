@@ -39,7 +39,7 @@ fn file(store: &mut Store, basis: Basis, end: &str, figures: &[(Metric, i64)]) {
         tag: "SomeTag".into(),
     };
     let record = FilingRecord {
-        isin: ISIN.parse().unwrap(),
+        share: ISIN.parse().unwrap(),
         isin_origin: IsinOrigin::Filing,
         company_name: "Example Industries Limited".into(),
         symbol: Some("EXAMPLEIND".into()),
@@ -53,6 +53,7 @@ fn file(store: &mut Store, basis: Basis, end: &str, figures: &[(Metric, i64)]) {
             time: None,
             origin: DateOrigin::FileName,
         },
+        accession: None,
         source: SourceRecord {
             kind: SourceKind::NseFiling,
             file_name: format!("{basis}-{end}.xml"),
@@ -120,7 +121,7 @@ fn trade(store: &mut Store) {
         }],
         replace: false,
         rescaled_on: None,
-        compared: Default::default(),
+        other_closes: Default::default(),
         disputed: Vec::new(),
     };
     store.save_prices(&ISIN.parse().unwrap(), &update).unwrap();

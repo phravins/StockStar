@@ -10,8 +10,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
-use serde::Deserialize;
-use stockstar_core::{Basis, Isin, Metric, MetricKind, Period};
+use serde::{Deserialize, Deserializer, de::Error};
+use stockstar_core::{Basis, Metric, MetricKind, Period, ShareId};
 use stockstar_store::Store;
 
 use crate::Outcome;
@@ -19,9 +19,11 @@ use crate::Outcome;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Published {
-    isin: Isin,
+    /// The ISIN, or US: and the symbol for a share in the United States.
+    #[serde(alias = "isin", deserialize_with = "share_id")]
+    share: ShareId,
     basis: Basis,
-    /// The unit of the printed amounts. Per-share figures are always in rupees.
+    /// The unit of the printed amounts. Per-share figures are always in full.
     unit: Unit,
     /// Where the numbers were read, so that someone else can check them.
     source: String,
@@ -58,12 +60,16 @@ impl Unit {
     }
 }
 
+fn share_id<'de, D: Deserializer<'de>>(raw: D) -> Result<ShareId, D::Error> {
+    String::deserialize(raw)?.parse().map_err(D::Error::custom)
+}
+
 pub fn run(store: &Store, files: &[PathBuf], out: &mut impl Write) -> Result<Outcome> {
-    let mut companies: BTreeMap<Isin, bool> = BTreeMap::new();
+    let mut companies: BTreeMap<ShareId, bool> = BTreeMap::new();
     for path in files {
         let published = read(path).with_context(|| path.display().to_string())?;
         let matched = check(store, path, &published, out)?;
-        *companies.entry(published.isin).or_insert(true) &= matched;
+        *companies.entry(published.share).or_insert(true) &= matched;
     }
     let good = companies.values().filter(|matched| **matched).count();
     writeln!(
@@ -89,12 +95,12 @@ fn read(path: &Path) -> Result<Published> {
 }
 
 fn check(store: &Store, path: &Path, published: &Published, out: &mut impl Write) -> Result<bool> {
-    let stored = store.figures(&published.isin, published.basis, None)?;
+    let stored = store.figures(&published.share, published.basis, None)?;
     writeln!(
         out,
         "{}: {}, {}",
         path.display(),
-        published.isin,
+        published.share,
         published.basis
     )?;
     let mut all_match = true;

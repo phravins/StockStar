@@ -1,10 +1,12 @@
-//! Brings daily prices up to date by asking only for the days that are missing,
-//! and checks every new price against the trading days of NSE and the price of
-//! the same share on BSE.
+//! Brings daily prices up to date by asking only for the days that are missing.
+//! In India every new price is checked against the trading days of the exchanges
+//! and, if the share trades on both, the price on NSE against the one on BSE.
 //!
 //! Every request for more days also covers the stored days next to them. If one
 //! of those prices has changed, the source has recalculated its history, for
 //! example after a share split, and the whole history is fetched again.
+
+mod united_states;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,20 +15,30 @@ use std::{
 };
 
 use anyhow::Result;
-use jiff::{Timestamp, ToSpan, civil::Date};
+use jiff::{Timestamp, ToSpan, civil::Date, tz::Offset};
+use rust_decimal::Decimal;
 use stockstar_core::{
-    DailyBar, HeldBar, Isin, Listing, PriceFetch, before_listing, compare, last_jump, out_of_place,
-    rating::since_last_jump, to_india_time,
+    DailyBar, HeldBar, Isin, Listing, Market, PriceFetch, ShareId, SourceKind, Venue,
+    before_listing, compare, last_jump, out_of_place, rating::since_last_jump, to_india_time,
 };
-use stockstar_sources::upstox::{Exchange, Upstox, UpstoxError};
+use stockstar_sources::{
+    dolthub::{DoltHub, DoltHubError},
+    upstox::{Exchange, Upstox, UpstoxError},
+};
 use stockstar_store::{PriceHistory, PriceUpdate, Store};
 use thiserror::Error;
 use tokio::task::JoinSet;
 
 use crate::Outcome;
 
-/// How far back the first fetch goes when the user does not say.
-const DEFAULT_YEARS: i32 = 10;
+/// How far back the first fetch goes when the user does not say. Upstox gives
+/// ten years at once; the source for the United States is far slower.
+const fn default_years(market: Market) -> i32 {
+    match market {
+        Market::India => 10,
+        Market::UnitedStates => 5,
+    }
+}
 
 /// How many days before the last stored one are fetched again. It gives the
 /// comparison with BSE some known days next to the new ones.
@@ -38,9 +50,42 @@ const AT_ONCE: usize = 4;
 
 /// The latest day whose prices can be asked for. Upstox adds a day to its
 /// history only after that day is over in India.
-pub fn last_complete_day(now: Timestamp) -> Date {
-    let today = to_india_time(now).date();
-    today.yesterday().unwrap_or(today)
+pub fn last_complete_day(market: Market, now: Timestamp) -> Date {
+    match market {
+        Market::India => {
+            let today = to_india_time(now).date();
+            today.yesterday().unwrap_or(today)
+        }
+        Market::UnitedStates => united_states::last_complete_day(now),
+    }
+}
+
+/// Whether later days should be there but have not been fetched.
+pub fn is_stale(market: Market, history: &PriceHistory, now: Timestamp) -> bool {
+    let last = last_complete_day(market, now);
+    match market {
+        Market::India => history.asked_to < last,
+        // After a holiday the last day stays without prices for a while.
+        Market::UnitedStates => united_states::is_late(history.asked_to, last),
+    }
+}
+
+/// Where the prices of a share come from.
+fn source_of(venue: Venue) -> SourceKind {
+    if venue.on_nse() {
+        SourceKind::UpstoxApi
+    } else if venue.on_bse() {
+        SourceKind::UpstoxBse
+    } else {
+        SourceKind::DoltHub
+    }
+}
+
+/// The services that prices come from.
+#[derive(Clone)]
+pub struct Desks {
+    pub upstox: Arc<Upstox>,
+    pub dolthub: DoltHub,
 }
 
 /// The first and last day of a range, both included.
@@ -58,31 +103,40 @@ pub struct Job {
     stored: Vec<DailyBar>,
     /// The first day with a stored price, if there is any.
     oldest: Option<Date>,
+    /// Whether the stored prices are from another exchange, as when a share
+    /// that was only on BSE comes to NSE. They are replaced as a whole.
+    moved: bool,
 }
 
 /// Works out what to ask for. Gives `None` when nothing is missing.
 pub fn plan(store: &Store, share: &Listing, from: Option<Date>, last: Date) -> Result<Option<Job>> {
-    let history = store.price_history(&share.isin)?;
+    let history = store.price_history(&share.id)?;
+    let market = share.id.market();
     let first = match &history {
         Some(history) => from.map_or(history.asked_from, |from| from.min(history.asked_from)),
-        None => from.unwrap_or_else(|| default_start(last)),
+        None => from.unwrap_or_else(|| default_start(market, last)),
     };
     let whole = (first, last);
+    let source = history.as_ref().and_then(|history| history.source);
+    let moved = source.is_some_and(|source| source != source_of(share.venue));
     let ranges = match &history {
-        Some(history) => missing(history, whole),
+        Some(history) if moved && last <= history.asked_to => Vec::new(),
+        Some(_) if moved => vec![whole],
+        Some(history) => missing(market, history, whole),
         None => Vec::from_iter((first <= last).then_some(whole)),
     };
     let Some((start, _)) = ranges.first() else {
         return Ok(None);
     };
-    let mut stored = store.prices_since(&share.isin, *start)?;
-    stored.retain(|bar| ranges.iter().any(|range| holds(range, bar.day)));
+    let mut stored = store.prices_since(&share.id, *start)?;
+    stored.retain(|bar| !moved && ranges.iter().any(|range| holds(range, bar.day)));
     Ok(Some(Job {
         share: share.clone(),
         whole,
         ranges,
         stored,
         oldest: history.and_then(|h| h.first).map(|bar| bar.day),
+        moved,
     }))
 }
 
@@ -91,7 +145,7 @@ fn holds((first, last): &Range, day: Date) -> bool {
 }
 
 /// The ranges that are not stored yet, each with some stored days next to it.
-fn missing(history: &PriceHistory, whole: Range) -> Vec<Range> {
+fn missing(market: Market, history: &PriceHistory, whole: Range) -> Vec<Range> {
     let (first, last) = whole;
     let (earlier, later) = (first < history.asked_from, last > history.asked_to);
     if !earlier && !later {
@@ -107,7 +161,8 @@ fn missing(history: &PriceHistory, whole: Range) -> Vec<Range> {
     let in_doubt = |day: Date| (later && day >= known_from) || (earlier && day <= known_to);
     let held = history.held.iter().map(|held| held.day);
     let disputed = history.disputed.iter().map(|disputed| disputed.day);
-    if held.chain(disputed).any(in_doubt) || (earlier && later && known_from <= known_to) {
+    let doubtful = market == Market::India && held.chain(disputed).any(in_doubt);
+    if doubtful || (earlier && later && known_from <= known_to) {
         return vec![whole];
     }
     let before = earlier.then_some((first, known_to.min(last)));
@@ -115,9 +170,10 @@ fn missing(history: &PriceHistory, whole: Range) -> Vec<Range> {
     before.into_iter().chain(after).collect()
 }
 
-/// Ten years that end on `last`, which is exactly what one request may cover.
-fn default_start(last: Date) -> Date {
-    let before = last.saturating_sub(DEFAULT_YEARS.years());
+/// Whole years that end on `last`. Ten of them are exactly what one request to
+/// Upstox may cover.
+fn default_start(market: Market, last: Date) -> Date {
+    let before = last.saturating_sub(default_years(market).years());
     before.tomorrow().unwrap_or(before)
 }
 
@@ -164,64 +220,20 @@ struct Totals {
 /// soon as it is complete. A run that is stopped goes on from there next time.
 pub async fn run(
     store: &mut Store,
-    upstox: Arc<Upstox>,
+    desks: Desks,
     jobs: Vec<Job>,
     out: &mut impl Write,
 ) -> Result<Outcome> {
-    let market = match market_days(store, &upstox, &jobs).await {
-        Ok(days) => Arc::new(days),
-        Err(error) => {
-            writeln!(
-                out,
-                "the trading days of NSE could not be fetched, so nothing was changed: {error}"
-            )?;
-            return Ok(Outcome::Problems);
-        }
-    };
     let count = jobs.len();
-    let mut requests_left: usize = jobs
-        .iter()
-        .map(|job| 1 + usize::from(job.share.on_bse))
-        .sum();
-    let mut waiting = jobs.into_iter();
-    let mut running = JoinSet::new();
+    let (jobs, elsewhere): (Vec<_>, Vec<_>) = jobs
+        .into_iter()
+        .partition(|job| job.share.id.market() == Market::India);
     let mut totals = Totals::default();
-    loop {
-        while running.len() < AT_ONCE
-            && let Some(job) = waiting.next()
-        {
-            let (upstox, market) = (Arc::clone(&upstox), Arc::clone(&market));
-            running.spawn(async move {
-                let result = collect(&upstox, &market, &job).await;
-                (job.share, result)
-            });
-        }
-        let Some(finished) = running.join_next().await else {
-            break;
-        };
-        let (share, result) = finished?;
-        requests_left -= 1 + usize::from(share.on_bse);
-        if count > AT_ONCE {
-            let place = totals.done + totals.failed + 1;
-            // One request a second.
-            let minutes = requests_left.div_ceil(60);
-            write!(out, "[{place} of {count}, {minutes} min left] ")?;
-        }
-        match result {
-            Ok(collected) => {
-                store.add_companies(std::slice::from_ref(&share))?;
-                store.save_prices(&share.isin, &collected.update)?;
-                totals.done += 1;
-                totals.held += collected.held();
-                totals.disputed += collected.update.disputed.len();
-                write_result(store, &share, &collected, out)?;
-            }
-            Err(trouble) => {
-                totals.failed += 1;
-                writeln!(out, "{}: {trouble}", share.symbol)?;
-            }
-        }
-        out.flush()?;
+    if !jobs.is_empty() {
+        in_india(store, desks.upstox, jobs, &mut totals, out).await?;
+    }
+    if !elsewhere.is_empty() {
+        united_states::run(store, &desks.dolthub, elsewhere, &mut totals, out).await?;
     }
     if count > 1 {
         writeln!(
@@ -237,6 +249,86 @@ pub async fn run(
     })
 }
 
+async fn in_india(
+    store: &mut Store,
+    upstox: Arc<Upstox>,
+    jobs: Vec<Job>,
+    totals: &mut Totals,
+    out: &mut impl Write,
+) -> Result<()> {
+    let market = match market_days(store, &upstox, &jobs).await {
+        Ok(days) => Arc::new(days),
+        Err(error) => {
+            writeln!(
+                out,
+                "the trading days of NSE could not be fetched, so no prices of India were changed: {error}"
+            )?;
+            totals.failed += u32::try_from(jobs.len()).unwrap_or(u32::MAX);
+            return Ok(());
+        }
+    };
+    let count = jobs.len();
+    let mut requests_left: usize = jobs.iter().map(|job| requests_for(&job.share)).sum();
+    let mut waiting = jobs.into_iter();
+    let mut running = JoinSet::new();
+    let mut place = 0;
+    loop {
+        while running.len() < AT_ONCE
+            && let Some(job) = waiting.next()
+        {
+            let (upstox, market) = (Arc::clone(&upstox), Arc::clone(&market));
+            running.spawn(async move {
+                let result = collect(&upstox, &market, &job).await;
+                (job.share, result)
+            });
+        }
+        let Some(finished) = running.join_next().await else {
+            break;
+        };
+        let (share, result) = finished?;
+        requests_left -= requests_for(&share);
+        place += 1;
+        if count > AT_ONCE {
+            // One request a second.
+            let minutes = requests_left.div_ceil(60);
+            write!(out, "[{place} of {count}, {minutes} min left] ")?;
+        }
+        finish(store, &share, result, totals, out)?;
+    }
+    Ok(())
+}
+
+/// Shares on both exchanges need a second request for the comparison.
+fn requests_for(share: &Listing) -> usize {
+    1 + usize::from(share.venue == Venue::NseAndBse)
+}
+
+/// Saves the prices of one share, or says why there are none.
+fn finish(
+    store: &mut Store,
+    share: &Listing,
+    result: Result<Collected, Trouble>,
+    totals: &mut Totals,
+    out: &mut impl Write,
+) -> Result<()> {
+    match result {
+        Ok(collected) => {
+            store.add_companies(std::slice::from_ref(share))?;
+            store.save_prices(&share.id, &collected.update)?;
+            totals.done += 1;
+            totals.held += collected.held();
+            totals.disputed += collected.update.disputed.len();
+            write_result(store, share, &collected, out)?;
+        }
+        Err(trouble) => {
+            totals.failed += 1;
+            writeln!(out, "{}: {trouble}", share.symbol)?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
 fn write_result(
     store: &Store,
     share: &Listing,
@@ -247,8 +339,8 @@ fn write_result(
     if collected.changed {
         writeln!(
             out,
-            "  past prices have changed at Upstox, as after a split or bonus, so the whole history \
-             was fetched again"
+            "  past prices have changed at the source, as after a split or bonus, so the whole \
+             history was fetched again"
         )?;
     }
     let held: Vec<_> = collected
@@ -288,33 +380,48 @@ fn days(count: usize) -> String {
 
 /// Says how many days are stored for a share, and up to when.
 pub fn write_state(store: &Store, share: &Listing, out: &mut impl Write) -> Result<()> {
-    let Some(history) = store.price_history(&share.isin)? else {
+    let Some(history) = store.price_history(&share.id)? else {
         return Ok(());
     };
     let last = history.last.map_or("none can be used".to_owned(), |last| {
         format!("the last is {}", last.day)
     });
-    writeln!(
+    write!(
         out,
-        "{}: {} stored, {last}; up to date to {}, {} compared with BSE",
+        "{}: {} stored, {last}; up to date to {}",
         share.symbol,
         days(history.days as usize),
         history.asked_to,
-        history.compared_days
     )?;
-    write_jump(store, &share.isin, out)
+    match share.venue {
+        Venue::NseAndBse => writeln!(out, ", {} compared with BSE", history.compared_days)?,
+        Venue::Nse | Venue::Bse => {
+            writeln!(out, ", only on {}", share.traded_on())?;
+        }
+        _ => writeln!(out, ", {}", share.traded_on())?,
+    }
+    write_jump(store, &share.id, out)
 }
 
-/// Names the last day on which the price moved further than trading allows.
-pub fn write_jump(store: &Store, isin: &Isin, out: &mut impl Write) -> Result<()> {
-    let bars = store.prices_since(isin, Date::MIN)?;
-    let (after, _) = since_last_jump(&bars);
+/// Names the last day on which the price moved further than is usual.
+pub fn write_jump(store: &Store, share: &ShareId, out: &mut impl Write) -> Result<()> {
+    let bars = store.prices_since(share, Date::MIN)?;
+    let (after, _) = since_last_jump(&bars, share.market());
     let before = bars[..bars.len() - after.len()].last();
     if let (Some(before), Some(after)) = (before, after.first()) {
+        let meaning = match share.market() {
+            Market::India => {
+                "as in a demerger, an unadjusted split or a long suspension: do not compare the \
+                 prices before and after it"
+            }
+            Market::UnitedStates => {
+                "by real news, or by a split that the source does not list: look it up before you \
+                 compare the prices before and after it"
+            }
+        };
         writeln!(
             out,
-            "  jump from {} on {} to {} on {}, as in a demerger, an unadjusted split or a long suspension: do not \
-             compare the prices before and after it",
+            "  jump from {} on {} to {} on {}, {meaning}",
             before.close, before.day, after.open, after.day
         )?;
     }
@@ -325,13 +432,17 @@ pub fn write_jump(store: &Store, isin: &Isin, out: &mut impl Write) -> Result<()
 #[derive(Debug, Error)]
 enum Trouble {
     #[error(transparent)]
-    Source(#[from] UpstoxError),
+    Upstox(#[from] UpstoxError),
+    #[error(transparent)]
+    DoltHub(#[from] DoltHubError),
+    #[error("{0} has no ISIN")]
+    NoIsin(ShareId),
     /// Not remembered as an answer, because the days would never be asked for
     /// again.
-    #[error("Upstox has no prices from {0} to {1}; nothing was changed")]
+    #[error("the source has no prices from {0} to {1}; nothing was changed")]
     NoPrices(Date, Date),
     #[error(
-        "past prices at Upstox have changed and now start on {now}, but the stored ones start on \
+        "past prices at the source have changed and now start on {now}, but the stored ones start on \
          {stored}; nothing was changed, so that no older prices are lost"
     )]
     Shorter { now: Date, stored: Date },
@@ -354,62 +465,84 @@ impl Collected {
     }
 }
 
+/// What the stored days show about the pages that were fetched now.
+struct Known {
+    changed: bool,
+    rescaled: bool,
+}
+
+impl Known {
+    fn from(job: &Job, pages: &[Vec<PriceFetch>]) -> Self {
+        let now = by_day(pages);
+        let same = |stored: &DailyBar| {
+            now.get(&stored.day)
+                .is_some_and(|now| stored.same_prices(now))
+        };
+        let rescaled = |stored: &DailyBar| {
+            let now = now.get(&stored.day);
+            now.is_some_and(|now| stored.is_rescaled(now))
+        };
+        Self {
+            changed: !job.stored.iter().all(same),
+            rescaled: job.stored.iter().any(rescaled),
+        }
+    }
+}
+
+fn by_day(pages: &[Vec<PriceFetch>]) -> BTreeMap<Date, DailyBar> {
+    let bars = pages.iter().flatten().flat_map(|fetch| &fetch.bars);
+    bars.map(|bar| (bar.day, bar.clone())).collect()
+}
+
+/// Whether the pages replace the stored history, after a check that no older
+/// prices are lost by that.
+fn replaces(job: &Job, ranges: &[Range], pages: &[Vec<PriceFetch>]) -> Result<bool, Trouble> {
+    let replace = ranges == [job.whole] && job.oldest.is_some();
+    let (first, last) = job.whole;
+    let now = by_day(pages).into_keys().next();
+    let now = now.ok_or(Trouble::NoPrices(first, last))?;
+    let longer = |stored: &Date| replace && !job.moved && now > *stored;
+    match job.oldest.filter(longer) {
+        Some(stored) => Err(Trouble::Shorter { now, stored }),
+        None => Ok(replace),
+    }
+}
+
 async fn collect(
     upstox: &Upstox,
     market: &BTreeSet<Date>,
     job: &Job,
 ) -> Result<Collected, Trouble> {
-    let isin = &job.share.isin;
+    let share = &job.share;
+    let isin: &Isin = &share.id.isin().ok_or(Trouble::NoIsin(share.id.clone()))?;
+    let exchange = if share.venue.on_nse() {
+        Exchange::Nse
+    } else {
+        Exchange::Bse
+    };
     let mut ranges = job.ranges.clone();
     let mut pages = Vec::new();
     for (first, last) in &ranges {
-        pages.push(
-            upstox
-                .daily_prices(Exchange::Nse, isin, *first, *last)
-                .await?,
-        );
+        pages.push(upstox.daily_prices(exchange, isin, *first, *last).await?);
     }
-    let bars = |pages: &[Vec<PriceFetch>]| -> BTreeMap<Date, DailyBar> {
-        let bars = pages.iter().flatten().flat_map(|fetch| &fetch.bars);
-        bars.map(|bar| (bar.day, bar.clone())).collect()
-    };
-    let now = bars(&pages);
-    let same = |stored: &DailyBar| {
-        now.get(&stored.day)
-            .is_some_and(|now| stored.same_prices(now))
-    };
-    let rescaled = |stored: &DailyBar| {
-        let now = now.get(&stored.day);
-        now.is_some_and(|now| stored.is_rescaled(now))
-    };
-    let changed = !job.stored.iter().all(same);
-    let rescaled = job.stored.iter().any(rescaled);
+    let known = Known::from(job, &pages);
     // What a jump means shows only next to the rest of the history.
     let jumped = pages
         .iter()
         .any(|pages| last_jump(&days_of(pages)).is_some());
     let (first, last) = job.whole;
-    if (changed || jumped) && ranges != [job.whole] {
+    if (known.changed || jumped) && ranges != [job.whole] {
         ranges = vec![job.whole];
-        pages = vec![
-            upstox
-                .daily_prices(Exchange::Nse, isin, first, last)
-                .await?,
-        ];
+        pages = vec![upstox.daily_prices(exchange, isin, first, last).await?];
     }
-    let replace = ranges == [job.whole] && job.oldest.is_some();
-    let now = bars(&pages).into_keys().next();
-    let now = now.ok_or(Trouble::NoPrices(first, last))?;
-    if let Some(stored) = job.oldest.filter(|stored| replace && now > *stored) {
-        return Err(Trouble::Shorter { now, stored });
-    }
+    let replace = replaces(job, &ranges, &pages)?;
 
-    let mut compared = BTreeSet::new();
+    let mut other_closes = BTreeMap::new();
     let mut disputed = Vec::new();
     for (range, pages) in ranges.iter().zip(&mut pages) {
         hold_closed_days(pages, market);
-        if !job.share.on_bse {
-            let odd = out_of_place(&days_of(pages), &[]);
+        if share.venue != Venue::NseAndBse {
+            let odd = out_of_place(&days_of(pages), &[], Market::India);
             hold(pages, odd);
             continue;
         }
@@ -430,12 +563,13 @@ async fn collect(
         let mut comparison = compare(&days_of(pages), &other);
         hold(pages, comparison.wrong);
         let far: BTreeSet<Date> = comparison.disputed.iter().map(|two| two.day).collect();
-        let near = comparison.days.iter().filter(|day| !far.contains(day));
-        let rest = out_of_place(&days_of(pages), &near.copied().collect::<Vec<_>>());
+        let near = comparison.days.iter().map(|(day, _)| *day);
+        let near: Vec<Date> = near.filter(|day| !far.contains(day)).collect();
+        let rest = out_of_place(&days_of(pages), &near, Market::India);
         let gone: BTreeSet<Date> = rest.iter().map(|held| held.day).collect();
-        comparison.days.retain(|day| !gone.contains(day));
+        comparison.days.retain(|(day, _)| !gone.contains(day));
         comparison.disputed.retain(|two| !gone.contains(&two.day));
-        compared.extend(comparison.days);
+        other_closes.extend::<Vec<(Date, Decimal)>>(comparison.days);
         disputed.extend(comparison.disputed);
         hold(pages, rest);
     }
@@ -445,11 +579,11 @@ async fn collect(
             asked_to: last,
             fetches: pages.into_iter().flatten().collect(),
             replace,
-            rescaled_on: rescaled.then_some(last),
-            compared,
+            rescaled_on: known.rescaled.then_some(last),
+            other_closes,
             disputed,
         },
-        changed,
+        changed: known.changed,
     })
 }
 
@@ -469,7 +603,10 @@ fn hold_closed_days(pages: &mut [PriceFetch], market: &BTreeSet<Date>) {
     let closed = bars.filter(|bar| bar.day < *latest && !market.contains(&bar.day));
     let held = closed.map(|bar| HeldBar {
         day: bar.day,
-        reason: format!("NSE was closed, but there is a close of {}", bar.close),
+        reason: format!(
+            "the exchanges were closed, but there is a close of {}",
+            bar.close
+        ),
     });
     hold(pages, held.collect());
 }

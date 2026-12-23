@@ -2,7 +2,8 @@ use jiff::{ToSpan, civil::Date};
 use rust_decimal::Decimal;
 
 use crate::{
-    AccountingStandard, Basis, DailyBar, EntityKind, Metric, Period, PeriodLength, StoredFigure,
+    AccountingStandard, Basis, DailyBar, EntityKind, Market, Metric, Period, PeriodLength,
+    StoredFigure,
 };
 
 /// Everything the rating may look at for one company.
@@ -86,15 +87,15 @@ pub(super) fn fits(value: Option<Decimal>) -> Found<Decimal> {
 
 /// The prices after the last jump, which are all on one scale, and the day of
 /// that jump.
-pub fn since_last_jump(prices: &[DailyBar]) -> (&[DailyBar], Option<Date>) {
-    let (bars, jump) = split_at_jump(prices);
+pub fn since_last_jump(prices: &[DailyBar], market: Market) -> (&[DailyBar], Option<Date>) {
+    let (bars, jump) = split_at_jump(prices, market);
     (bars, jump.map(|jump| jump.day))
 }
 
-fn split_at_jump(prices: &[DailyBar]) -> (&[DailyBar], Option<Jump>) {
+fn split_at_jump(prices: &[DailyBar], market: Market) -> (&[DailyBar], Option<Jump>) {
     let pairs = prices.windows(2).enumerate().rev();
     let mut jumps =
-        pairs.filter_map(|(index, pair)| Some((index, Jump::between(&pair[0], &pair[1])?)));
+        pairs.filter_map(|(index, pair)| Some((index, Jump::between(&pair[0], &pair[1], market)?)));
     match jumps.next() {
         Some((index, jump)) => (&prices[index + 1..], Some(jump)),
         None => (prices, None),
@@ -110,7 +111,7 @@ impl<'a> Facts<'a> {
             jump: None,
         };
         facts.years = facts.years_in_a_row();
-        (facts.bars, facts.jump) = split_at_jump(evidence.prices);
+        (facts.bars, facts.jump) = split_at_jump(evidence.prices, Market::India);
         facts
     }
 
@@ -274,9 +275,15 @@ impl Jump {
     /// Real openings between 2016 and 2026 stayed within 20% down and 22% up
     /// for 22 shares, the wildest included, and demergers moved prices by 28.9%
     /// or more. A bonus of one share for three takes off 25%.
-    fn between(before: &DailyBar, now: &DailyBar) -> Option<Self> {
+    ///
+    /// Exchanges in the United States have no daily limits, so there only a
+    /// move as large as a split of two for one stands out.
+    fn between(before: &DailyBar, now: &DailyBar, market: Market) -> Option<Self> {
         let ratio = now.open.checked_div(before.close)?;
-        let usual = Decimal::new(76, 2)..=Decimal::new(130, 2);
+        let usual = match market {
+            Market::India => Decimal::new(76, 2)..=Decimal::new(130, 2),
+            Market::UnitedStates => Decimal::new(55, 2)..=Decimal::new(180, 2),
+        };
         (!usual.contains(&ratio)).then_some(Self {
             day: now.day,
             ratio,

@@ -9,7 +9,7 @@ use rust_xlsxwriter::{
 use stockstar_core::rating::Verdict;
 
 use crate::{
-    ExportError, NOT_ADVICE, PRIVATE_USE, Report,
+    ExportError, NOT_ADVICE, Report, sign,
     table::{Align, Cell, Table, long_day},
     tables::{self, Statement},
 };
@@ -33,7 +33,7 @@ pub fn workbook(report: &Report) -> Result<Vec<u8>, ExportError> {
             .set_author("StockStar")
             .set_creation_datetime(&created),
     );
-    let prices = tables::daily_prices(&report.prices, usize::MAX);
+    let prices = tables::daily_prices(report, usize::MAX);
     summary(book.add_worksheet(), report, prices.as_ref())?;
 
     let assessment = report.assessment.as_ref();
@@ -47,16 +47,16 @@ pub fn workbook(report: &Report) -> Result<Vec<u8>, ExportError> {
                 tables::statement(report, Statement::BalanceSheet, usize::MAX),
             ],
         ),
-        ("Filed values", vec![tables::filed_values(&report.figures)]),
+        ("Filed values", vec![tables::filed_values(report)]),
         ("Prices", vec![prices]),
-        ("Prices by year", vec![tables::price_years(&report.prices)]),
+        ("Prices by year", vec![tables::price_years(report)]),
         (
             "Checks",
             vec![
                 assessment.map(tables::checks),
                 tables::price_checks(report),
                 tables::doubtful_days(report),
-                tables::sources(&report.figures),
+                tables::sources(report),
             ],
         ),
     ];
@@ -86,12 +86,7 @@ fn summary(
     let bold = Format::new().set_bold();
     let label = grey();
     sheet.write_with_format(0, 0, &report.name, &bold.clone().set_font_size(16))?;
-    sheet.write_with_format(
-        1,
-        0,
-        format!("{} on NSE, ISIN {}", report.symbol, report.isin),
-        &label,
-    )?;
+    sheet.write_with_format(1, 0, report.listed(), &label)?;
     let mut line = 3;
     if let Some(assessment) = &report.assessment {
         sheet.write_with_format(line, 0, "Rating", &label)?;
@@ -116,15 +111,17 @@ fn summary(
         line += 1;
     }
     for number in tables::key_numbers(report) {
-        let unit = if number.rupees { " (₹)" } else { "" };
-        sheet.write_with_format(line, 0, number.label + unit, &label)?;
+        let unit = number
+            .sign
+            .map_or(String::new(), |sign| format!(" ({sign})"));
+        sheet.write_with_format(line, 0, number.label + &unit, &label)?;
         write(sheet, line, 1, &number.value, &bold)?;
         sheet.write_with_format(line, 2, number.note, &after_a_number(label.clone()))?;
         line += 1;
     }
     line += 1;
     if let Some(prices) = prices.filter(|prices| prices.rows.len() > 1) {
-        sheet.insert_chart(line, 0, &price_chart(prices)?)?;
+        sheet.insert_chart(line, 0, &price_chart(prices, report)?)?;
         line += 19;
     }
     let made = format!(
@@ -132,18 +129,19 @@ fn summary(
         long_day(report.made)
     );
     sheet.write_with_format(line, 0, made, &label)?;
-    sheet.write_with_format(line + 1, 0, PRIVATE_USE, &label)?;
+    sheet.write_with_format(line + 1, 0, report.sources(), &label)?;
     Ok(())
 }
 
-fn price_chart(prices: &Table) -> Result<Chart, XlsxError> {
+fn price_chart(prices: &Table, report: &Report) -> Result<Chart, XlsxError> {
+    let name = format!("Closing price, {}", sign(report.market().currency()));
     // The table begins under its title, its note and an empty line.
     let first = FIRST_ROW + 1;
     let last = FIRST_ROW + prices.rows.len() as u32;
     let mut chart = Chart::new(ChartType::Line);
     chart
         .add_series()
-        .set_name("Closing price, ₹")
+        .set_name(&name)
         .set_categories(("Prices", first, 0, last, 0))
         .set_values(("Prices", first, 4, last, 4))
         .set_format(
@@ -155,7 +153,7 @@ fn price_chart(prices: &Table) -> Result<Chart, XlsxError> {
         );
     let mut light = ChartLine::new();
     light.set_color(Color::RGB(0xE0_E0_E0)).set_width(0.75);
-    chart.title().set_name("Closing price, ₹");
+    chart.title().set_name(&name);
     chart.legend().set_hidden();
     chart
         .x_axis()
@@ -191,7 +189,7 @@ fn write_tables(sheet: &mut Worksheet, tables: &[Table]) -> Result<(), XlsxError
             let texts = table
                 .rows
                 .iter()
-                .map(|row| row.cells[index].to_text().chars().count());
+                .map(|row| row.cells[index].to_text(table.digits).chars().count());
             // A filter button needs some room beside the title.
             let width = texts.fold(column.title.chars().count() + 3, usize::max);
             let width = if column.wraps {

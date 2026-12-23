@@ -190,7 +190,7 @@ impl ResultsFile {
             return Err(ImportError::FiledInFuture(filed.date));
         }
         Ok(FilingRecord {
-            isin,
+            share: isin.into(),
             isin_origin,
             company_name: self.company_name,
             symbol: self.symbol,
@@ -200,6 +200,7 @@ impl ResultsFile {
             audited: self.audited,
             period: self.period,
             filed,
+            accession: None,
             source: SourceRecord {
                 kind: SourceKind::NseFiling,
                 file_name: file.name.clone(),

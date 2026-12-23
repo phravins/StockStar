@@ -128,16 +128,16 @@ fn import_one(
     let isin = match (&results.isin, given, &results.symbol) {
         (None, None, Some(symbol)) => store
             .listing(symbol)?
-            .map(|share| (share.isin, IsinOrigin::Listing)),
+            .and_then(|share| Some((share.id.isin()?, IsinOrigin::Listing))),
         (_, given, _) => given,
     };
     let record = results.into_record(&file, isin, args.filed, Timestamp::now())?;
 
     match store.save_filing(&record, args.replace)? {
-        Saved::AlreadyStored { isin, version } => {
+        Saved::AlreadyStored { share, version } => {
             writeln!(
                 out,
-                "  already stored for {isin} as version {version}; nothing changed"
+                "  already stored for {share} as version {version}; nothing changed"
             )?;
             writeln!(out, "  use --replace to read it again")?;
             return Ok(Imported::Known);
@@ -149,7 +149,7 @@ fn import_one(
     writeln!(
         out,
         "{}, {}, {}",
-        record.company_name, record.isin, record.basis
+        record.company_name, record.share, record.basis
     )?;
     writeln!(
         out,

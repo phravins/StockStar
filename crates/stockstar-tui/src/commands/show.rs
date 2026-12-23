@@ -2,7 +2,7 @@ use std::io::Write;
 
 use anyhow::{Result, bail};
 use jiff::civil::Date;
-use stockstar_core::{Basis, EntityKind, StoredFigure};
+use stockstar_core::{Basis, EntityKind, Market, StoredFigure};
 use stockstar_store::{CompanySummary, Store};
 
 use crate::{Outcome, format::amount};
@@ -19,7 +19,7 @@ pub fn companies(store: &Store, out: &mut impl Write) -> Result<Outcome> {
     writeln!(
         out,
         "{:<14}{:<14}{:<9}{:>8}  {:<12}Name",
-        "ISIN", "Symbol", "Kind", "Filings", "Data to"
+        "ID", "Symbol", "Kind", "Filings", "Data to"
     )?;
     for c in companies {
         let symbol = c.symbol.as_deref().unwrap_or("-");
@@ -30,7 +30,7 @@ pub fn companies(store: &Store, out: &mut impl Write) -> Result<Outcome> {
         writeln!(
             out,
             "{:<14}{symbol:<14}{kind:<9}{:>8}  {last:<12}{}",
-            c.isin, c.filings, c.name
+            c.share, c.filings, c.name
         )?;
     }
     Ok(Outcome::Good)
@@ -38,6 +38,17 @@ pub fn companies(store: &Store, out: &mut impl Write) -> Result<Outcome> {
 
 pub(super) fn find(store: &Store, company: &str) -> Result<CompanySummary> {
     let mut found = store.find_companies(company)?;
+    // A symbol that is used in both countries stands for the share in India.
+    let is_in_india = |found: &CompanySummary| found.share.market() == Market::India;
+    if found.iter().any(is_in_india) {
+        found.retain(is_in_india);
+    }
+    // Its number on BSE is known only from the list.
+    if found.is_empty()
+        && let Some(share) = store.listing(company)?
+    {
+        found = store.find_companies(share.id.as_str())?;
+    }
     match (found.pop(), found.is_empty()) {
         (Some(one), true) => Ok(one),
         (None, _) => match store.listing(company)? {
@@ -49,7 +60,7 @@ pub(super) fn find(store: &Store, company: &str) -> Result<CompanySummary> {
             None => bail!("{company} is not stored; look for it with `stockstar search`"),
         },
         (Some(last), false) => {
-            let isins = found.iter().chain([&last]).map(|c| c.isin.as_str());
+            let isins = found.iter().chain([&last]).map(|c| c.share.as_str());
             let isins = isins.collect::<Vec<_>>().join(", ");
             bail!("{company} matches more than one ISIN; use one of {isins}")
         }
@@ -58,7 +69,10 @@ pub(super) fn find(store: &Store, company: &str) -> Result<CompanySummary> {
 
 pub(super) fn write_heading(company: &CompanySummary, out: &mut impl Write) -> Result<()> {
     let symbol = company.symbol.as_deref().unwrap_or("no symbol");
-    writeln!(out, "{} ({symbol}, {})", company.name, company.isin)?;
+    match company.share.market() {
+        Market::India => writeln!(out, "{} ({symbol}, {})", company.name, company.share)?,
+        Market::UnitedStates => writeln!(out, "{} ({})", company.name, company.share)?,
+    }
     Ok(())
 }
 
@@ -75,7 +89,7 @@ pub(super) fn figures_in_force(
         None => &[Basis::Consolidated, Basis::Standalone][..],
     };
     for &basis in choices {
-        let figures = store.figures(&company.isin, basis, as_of)?;
+        let figures = store.figures(&company.share, basis, as_of)?;
         if !figures.is_empty() {
             return Ok(Some((basis, figures)));
         }
@@ -104,6 +118,9 @@ pub fn figures(
         Some(date) => writeln!(out, " as known on {date}")?,
         None => writeln!(out)?,
     }
+    if let Some(newer) = &company.newer {
+        writeln!(out, "Note: {newer}")?;
+    }
     let mut period = None;
     for stored in &figures {
         let figure = &stored.figure;
@@ -128,7 +145,7 @@ pub fn figures(
 pub fn filings(store: &Store, company: &str, out: &mut impl Write) -> Result<Outcome> {
     let company = find(store, company)?;
     write_heading(&company, out)?;
-    for f in store.filings(&company.isin)? {
+    for f in store.filings(&company.share)? {
         let audited = match f.audited {
             Some(true) => "audited",
             Some(false) => "unaudited",
@@ -138,10 +155,26 @@ pub fn filings(store: &Store, company: &str, out: &mut impl Write) -> Result<Out
         writeln!(out, "  {}, {audited}, {} figures", f.standard, f.figures)?;
         writeln!(
             out,
-            "  filed {}, {}; ISIN {}",
-            f.filed.date, f.filed.origin, f.isin_origin
+            "  filed {}, {}; {} {}",
+            f.filed.date,
+            f.filed.origin,
+            if company.share.isin().is_some() {
+                "ISIN"
+            } else {
+                "company"
+            },
+            f.isin_origin
         )?;
-        writeln!(out, "  file {}", f.file_name)?;
+        writeln!(
+            out,
+            "  {} {}",
+            if company.share.isin().is_some() {
+                "file"
+            } else {
+                "SEC filing"
+            },
+            f.file_name
+        )?;
         writeln!(
             out,
             "  SHA-256 {}, imported {}",

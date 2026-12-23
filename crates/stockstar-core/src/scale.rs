@@ -9,12 +9,16 @@ use jiff::civil::Date;
 use rust_decimal::Decimal;
 
 use crate::{
-    DailyBar, HeldBar,
+    DailyBar, HeldBar, Market,
     compare::{ABSURD, LONGEST_BREAK_DAYS, NOTABLE, divide, size},
 };
 
-/// From one day to the next no share goes this far by trading.
+/// From one day to the next no share goes this far by trading in India, where
+/// exchanges stop it.
 const JUMP: Decimal = Decimal::from_parts(19, 0, 0, false, 1);
+/// In the United States shares of small companies do go further than that, and
+/// come back.
+const JUMP_WITHOUT_LIMITS: Decimal = Decimal::from_parts(5, 0, 0, false, 0);
 /// How far the way back may differ from the way there, as the price moves by
 /// itself on both days.
 const SAME_FACTOR: Decimal = Decimal::from_parts(12, 0, 0, false, 1);
@@ -54,7 +58,11 @@ pub fn before_listing(bars: &[DailyBar], other: &[DailyBar]) -> Vec<HeldBar> {
 ///
 /// `confirmed` are the days on which another exchange had the same price. So
 /// they belong to this share, whatever happened during a pause after them.
-pub fn out_of_place(bars: &[DailyBar], confirmed: &[Date]) -> Vec<HeldBar> {
+pub fn out_of_place(bars: &[DailyBar], confirmed: &[Date], market: Market) -> Vec<HeldBar> {
+    let jump = match market {
+        Market::India => JUMP,
+        Market::UnitedStates => JUMP_WITHOUT_LIMITS,
+    };
     let first_confirmed = confirmed.iter().min();
     let restart = |step: &Step| {
         let limit = if step.days > LONG_PAUSE_DAYS {
@@ -77,7 +85,7 @@ pub fn out_of_place(bars: &[DailyBar], confirmed: &[Date]) -> Vec<HeldBar> {
         .collect();
 
     let jumps: Vec<Step> = steps(bars)
-        .filter(|step| step.place > start && step.days <= LONGEST_BREAK_DAYS && step.is_jump())
+        .filter(|step| step.place > start && step.days <= LONGEST_BREAK_DAYS && step.is_jump(jump))
         .collect();
     // The newest prices are right, so the pairs are looked for from the end.
     let mut rest = &jumps[..];
@@ -100,7 +108,7 @@ pub fn out_of_place(bars: &[DailyBar], confirmed: &[Date]) -> Vec<HeldBar> {
 
 /// The day of the last jump of the price, for whatever reason.
 pub fn last_jump(bars: &[DailyBar]) -> Option<Date> {
-    let jump = steps(bars).rfind(Step::is_jump)?;
+    let jump = steps(bars).rfind(|step| step.is_jump(JUMP))?;
     Some(bars[jump.place].day)
 }
 
@@ -116,8 +124,8 @@ struct Step {
 }
 
 impl Step {
-    fn is_jump(&self) -> bool {
-        self.notable && size(self.factor) >= JUMP
+    fn is_jump(&self, limit: Decimal) -> bool {
+        self.notable && size(self.factor) >= limit
     }
 }
 
@@ -189,19 +197,24 @@ mod tests {
     /// As in 2021 for a real share that trades on NSE only.
     #[test]
     fn a_jump_that_is_taken_back_is_wrong() {
-        let held = out_of_place(&bars(&["8", "8.4", "42", "45", "41.7", "8.25", "8.3"]), &[]);
+        let held = out_of_place(
+            &bars(&["8", "8.4", "42", "45", "41.7", "8.25", "8.3"]),
+            &[],
+            Market::India,
+        );
         assert_eq!(days(&held), [3, 4, 5]);
         assert_eq!(
             held[0].reason,
             "the close of 42 is on a wrong scale: all prices from 2025-04-03 to 2025-04-05 \
              are about 5 times too high"
         );
-        let held = out_of_place(&bars(&["100", "10", "100"]), &[]);
+        let held = out_of_place(&bars(&["100", "10", "100"]), &[], Market::India);
         assert!(held[0].reason.ends_with("10 times too low"));
         // As for a real share: high and low by turns, and low at the end.
         let held = out_of_place(
             &bars(&["30", "300", "301", "31", "305", "28", "40", "410", "38"]),
             &[],
+            Market::India,
         );
         assert_eq!(days(&held), [2, 3, 5, 8]);
     }
@@ -221,13 +234,21 @@ mod tests {
             &["10"],
             &[],
         ] {
-            assert_eq!(out_of_place(&bars(closes), &[]), [], "{closes:?}");
+            assert_eq!(
+                out_of_place(&bars(closes), &[], Market::India),
+                [],
+                "{closes:?}"
+            );
         }
     }
 
     #[test]
     fn prices_from_before_a_pause_can_belong_to_something_else() {
-        let held = out_of_place(&bars(&["646", "640", "0", "6.5", "6.8"]), &[]);
+        let held = out_of_place(
+            &bars(&["646", "640", "0", "6.5", "6.8"]),
+            &[],
+            Market::India,
+        );
         assert_eq!(days(&held), [1, 2]);
         assert_eq!(
             held[1].reason,
@@ -235,13 +256,22 @@ mod tests {
         );
         // Real: a share that was suspended for almost two years.
         let suspended = bars(&["646", "640", "0", "6.5", "6.8"]);
-        assert_eq!(out_of_place(&suspended, &[suspended[1].day]), []);
-        assert_eq!(out_of_place(&suspended, &[suspended[2].day]).len(), 2);
+        assert_eq!(
+            out_of_place(&suspended, &[suspended[1].day], Market::India),
+            []
+        );
+        assert_eq!(
+            out_of_place(&suspended, &[suspended[2].day], Market::India).len(),
+            2
+        );
         // Real, on both exchanges: 0.15 one day and 527 the next.
-        let held = out_of_place(&bars(&["0.15", "0.15", "527", "578"]), &[]);
+        let held = out_of_place(&bars(&["0.15", "0.15", "527", "578"]), &[], Market::India);
         assert_eq!(days(&held), [1, 2]);
         // A special dividend of nearly the whole price, or 100 shares made one.
-        assert_eq!(out_of_place(&bars(&["717", "9", "900", "910"]), &[]), []);
+        assert_eq!(
+            out_of_place(&bars(&["717", "9", "900", "910"]), &[], Market::India),
+            []
+        );
     }
 
     /// As for many companies that were listed from 2020 on.
@@ -265,6 +295,16 @@ mod tests {
     fn absurd_prices_do_not_panic() {
         let max = Decimal::MAX.to_string();
         let tiny = Decimal::from_i128_with_scale(1, 28).to_string();
-        out_of_place(&bars(&[&max, &tiny, &max, "0", &tiny]), &[]);
+        out_of_place(&bars(&[&max, &tiny, &max, "0", &tiny]), &[], Market::India);
+    }
+
+    /// Real moves of small companies in 2021 were as large as this.
+    #[test]
+    fn shares_without_limits_may_double_and_halve() {
+        let wild = bars(&["10", "24", "11", "10.5"]);
+        assert_eq!(days(&out_of_place(&wild, &[], Market::India)), [2]);
+        assert!(out_of_place(&wild, &[], Market::UnitedStates).is_empty());
+        let wrong = bars(&["100", "10", "100"]);
+        assert_eq!(days(&out_of_place(&wrong, &[], Market::UnitedStates)), [2]);
     }
 }

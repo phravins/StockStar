@@ -14,19 +14,21 @@ mod period;
 mod price;
 pub mod rating;
 mod scale;
+mod share;
 mod text;
 
 pub use compare::{Comparison, Disputed, compare};
 pub use date::{from_india_time, parse_date, to_india_time};
 pub use filing::{
     AccountingStandard, Basis, Currency, DateOrigin, EntityKind, Figure, FilingDate, FilingRecord,
-    HeldFact, IsinOrigin, SourceKind, SourceRecord, StoredFigure, UnknownCode,
+    HeldFact, IsinOrigin, NewerFiling, SourceKind, SourceRecord, StoredFigure, UnknownCode,
 };
 pub use isin::{Isin, IsinError};
-pub use listing::Listing;
+pub use listing::{Listing, Venue};
 pub use metric::{Metric, MetricKind};
-pub use number::group_indian;
+pub use number::{Digits, group_indian, group_thousands};
 pub use period::{Period, PeriodError, PeriodLength};
 pub use price::{DailyBar, HeldBar, PriceFetch};
 pub use scale::{before_listing, last_jump, out_of_place};
+pub use share::{Market, ShareId, ShareIdError};
 pub use text::clean_text;

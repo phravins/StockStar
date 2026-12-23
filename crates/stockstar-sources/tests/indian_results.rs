@@ -261,7 +261,7 @@ fn identity_and_dates_are_checked() {
     };
 
     let good = record(None, None).unwrap();
-    assert_eq!(good.isin.as_str(), "INE0SYNTH010");
+    assert_eq!(good.share.as_str(), "INE0SYNTH010");
     assert_eq!(good.isin_origin, IsinOrigin::Filing);
     assert_eq!(good.filed.date, date("2025-04-25"));
     assert_eq!(good.filed.origin, DateOrigin::FileName);

@@ -58,9 +58,9 @@ pub struct Disputed {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Comparison {
-    /// The days with a price on both exchanges, without those on which the other
-    /// one is wrong.
-    pub days: Vec<Date>,
+    /// The days with a price on both exchanges and the close on the other one,
+    /// without the days on which that one is wrong.
+    pub days: Vec<(Date, Decimal)>,
     /// Days on which this exchange's price is wrong.
     pub wrong: Vec<HeldBar>,
     pub disputed: Vec<Disputed>,
@@ -118,7 +118,10 @@ pub fn compare(bars: &[DailyBar], other: &[DailyBar]) -> Comparison {
         })
         .collect();
     let mut result = Comparison {
-        days: pairs.iter().map(|pair| bars[pair.place].day).collect(),
+        days: pairs
+            .iter()
+            .map(|pair| (bars[pair.place].day, pair.other))
+            .collect(),
         ..Comparison::default()
     };
     let mut start = 0;
@@ -142,7 +145,7 @@ pub fn compare(bars: &[DailyBar], other: &[DailyBar]) -> Comparison {
             || is_foreign(other, bars, &swapped, far_before, far_after)
         {
             let days: BTreeSet<Date> = run.iter().map(|pair| bars[pair.place].day).collect();
-            result.days.retain(|day| !days.contains(day));
+            result.days.retain(|(day, _)| !days.contains(day));
         } else {
             result.disputed.extend(run.iter().map(|pair| Disputed {
                 day: bars[pair.place].day,

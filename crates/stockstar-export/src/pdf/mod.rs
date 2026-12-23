@@ -16,10 +16,13 @@ use krilla::{
     surface::Surface,
 };
 use page::{GREY, HEIGHT, INK, LEFT, LINE, Mark, Pages, RIGHT, Rgb, WIDTH, YELLOW};
-use stockstar_core::rating::{Verdict, since_last_jump};
+use stockstar_core::{
+    Digits, Market,
+    rating::{Verdict, since_last_jump},
+};
 
 use crate::{
-    ExportError, NOT_ADVICE, PRIVATE_USE, Report,
+    ExportError, NOT_ADVICE, Report,
     table::{Cell, long_day},
     tables::{self, KeyNumber, Statement},
 };
@@ -66,9 +69,9 @@ fn failed(reason: &str) -> ExportError {
 fn lay_out(report: &Report, fonts: &Fonts) -> Vec<Vec<Mark>> {
     let mut pages = Pages::new(fonts);
     title(&mut pages, report);
-    key_numbers(&mut pages, &tables::key_numbers(report));
-    let (bars, _) = since_last_jump(&report.prices);
-    chart::draw(&mut pages, bars);
+    key_numbers(&mut pages, &tables::key_numbers(report), report.digits());
+    let (bars, _) = since_last_jump(&report.prices, report.market());
+    chart::draw(&mut pages, bars, report.market());
     if let Some(assessment) = &report.assessment {
         if let Verdict::NotRated { reasons } = &assessment.verdict {
             pages.heading("Why there is no rating", 40.0);
@@ -93,8 +96,8 @@ fn lay_out(report: &Report, fonts: &Fonts) -> Vec<Vec<Mark>> {
         pages.table(table);
     }
     let prices = [
-        tables::price_years(&report.prices),
-        tables::daily_prices(&report.prices, DAYS),
+        tables::price_years(report),
+        tables::daily_prices(report, DAYS),
     ];
     for table in prices.iter().flatten() {
         pages.table(table);
@@ -115,7 +118,7 @@ fn lay_out(report: &Report, fonts: &Fonts) -> Vec<Vec<Mark>> {
         }
         pages.table(&table);
     }
-    if let Some(table) = tables::sources(&report.figures) {
+    if let Some(table) = tables::sources(report) {
         pages.table(&table);
     }
     frame(&mut pages, report);
@@ -132,8 +135,7 @@ fn title(pages: &mut Pages, report: &Report) {
         pages.y += 21.0;
     }
     pages.y -= 5.0;
-    let about = format!("{} on NSE  ·  ISIN {}", report.symbol, report.isin);
-    pages.text(LEFT, &about, 9.0, Weight::Regular, GREY);
+    pages.text(LEFT, &report.listed(), 9.0, Weight::Regular, GREY);
     let below = pages.y;
 
     let verdict = report
@@ -156,9 +158,15 @@ fn title(pages: &mut Pages, report: &Report) {
     }
     let words = match &verdict {
         Some((Verdict::Rated { points, .. }, _)) => {
-            format!("{} of 5 points", Cell::Number(*points, 2).to_text())
+            format!(
+                "{} of 5 points",
+                Cell::Number(*points, 2).to_text(report.digits())
+            )
         }
         Some(_) => "No rating".to_owned(),
+        None if report.market() == Market::UnitedStates => {
+            "Not rated, as only shares in India are so far".to_owned()
+        }
         None => "No results stored, so no rating".to_owned(),
     };
     pages.y = if count.is_some() {
@@ -176,17 +184,20 @@ fn fonts_wrap(pages: &Pages, text: &str, width: f32) -> Vec<String> {
 }
 
 /// Up to eight numbers in two rows of four.
-fn key_numbers(pages: &mut Pages, numbers: &[KeyNumber]) {
+fn key_numbers(pages: &mut Pages, numbers: &[KeyNumber], digits: Digits) {
     let width = (RIGHT - LEFT) / 4.0;
     for row in numbers.chunks(4) {
         let top = pages.y;
         for (index, number) in row.iter().enumerate() {
             let x = LEFT + width * index as f32;
-            let sign = if number.rupees { "₹ " } else { "" };
+            let sign = number
+                .sign
+                .as_ref()
+                .map_or(String::new(), |sign| format!("{sign} "));
             pages.y = top + 18.0;
             pages.text(x, &number.label, 8.0, Weight::Regular, GREY);
             pages.y += 16.0;
-            let value = sign.to_owned() + &number.value.to_text();
+            let value = sign + &number.value.to_text(digits);
             let size = pages
                 .fonts
                 .fitting(&value, 13.0, Weight::Bold, width - 12.0);
@@ -229,7 +240,7 @@ fn frame(pages: &mut Pages, report: &Report) {
         let page = &mut pages.pages[index];
         page.push(text(LEFT, y, made));
         page.push(text(right, y, number));
-        page.push(text(LEFT, y + 10.0, PRIVATE_USE.to_owned()));
+        page.push(text(LEFT, y + 10.0, report.sources().to_owned()));
         if index > 0 {
             page.push(text(LEFT, 42.0, name.clone()));
             page.push(Mark::Line {

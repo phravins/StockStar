@@ -18,7 +18,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use commands::export::FileKind;
+use commands::{export::FileKind, prices::Sources};
 use jiff::{Timestamp, civil::Date};
 use stockstar_core::{Basis, Isin, parse_date};
 use stockstar_sources::{india::ResultsForm, upstox::Upstox};
@@ -38,20 +38,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Find a share on NSE by its symbol, name or ISIN
+    /// Find a share on NSE, BSE or an exchange in the United States
     Search {
         /// One or more words, for example: tata steel
         #[arg(required = true)]
         text: Vec<String>,
     },
-    /// Fetch the daily prices that are missing, and check them
+    /// Fetch the daily prices that are missing, and results from the SEC
     Fetch {
-        /// Symbols or ISINs of any shares on NSE [default: every stored company]
+        /// Symbols, ISINs or BSE numbers, or US:SYMBOL [default: every stored company]
         companies: Vec<String>,
-        /// Fetch every share on NSE, which takes about 100 minutes the first time
+        /// Fetch every share on NSE and BSE, which takes over two hours the first time
         #[arg(long, conflicts_with = "companies")]
         all: bool,
-        /// Go back to this date [default: 10 years on the first fetch]
+        /// Go back to this date [default: 10 years on the first fetch, 5 in the United States]
         #[arg(long, value_name = "YYYY-MM-DD", value_parser = date)]
         from: Option<Date>,
     },
@@ -67,11 +67,11 @@ enum Command {
     Results {
         /// Symbol or ISIN
         company: String,
-        /// Open the company's page on NSE in the browser
+        /// Open the page with the files in the browser
         #[arg(long)]
         open: bool,
     },
-    /// Import financial results (XBRL files) that you downloaded from NSE
+    /// Import results (XBRL files) that you downloaded from NSE or BSE
     Import(ImportArgs),
     /// Rate companies from 1 to 5 stars, or say what is missing
     Rate {
@@ -227,9 +227,9 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<Outcome> {
             all,
             from,
         } => {
-            let (mut store, upstox, now) = (open_store(db)?, Upstox::new()?, Timestamp::now());
+            let (mut store, sources, now) = (open_store(db)?, Sources::new()?, Timestamp::now());
             wait(commands::prices::fetch(
-                &mut store, upstox, &companies, all, from, now, out,
+                &mut store, sources, &companies, all, from, now, out,
             ))
         }
         Command::Prices { company, days } => {
@@ -244,8 +244,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<Outcome> {
         }
         Command::Export(args) => {
             let (mut store, now) = (open_store(db)?, Timestamp::now());
-            let upstox = (!args.offline).then(Upstox::new).transpose()?;
-            wait(commands::export::run(&mut store, upstox, args, now, out))
+            let sources = (!args.offline).then(Sources::new).transpose()?;
+            wait(commands::export::run(&mut store, sources, args, now, out))
         }
         Command::Verify { files } => commands::verify::run(&open_store(db)?, &files, out),
     }

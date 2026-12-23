@@ -1,4 +1,5 @@
-//! Says which results a rating still needs, and where to get them.
+//! Gets the results of companies in the United States, and says which ones of
+//! companies in India a rating still needs and where to get them.
 
 use std::{
     io::Write,
@@ -7,7 +8,8 @@ use std::{
 
 use anyhow::Result;
 use jiff::{Timestamp, ToSpan, civil::Date};
-use stockstar_core::to_india_time;
+use stockstar_core::{Listing, Market, to_india_time};
+use stockstar_sources::sec::{Filed, Sec, SecError};
 use stockstar_store::Store;
 
 use super::shares::resolve;
@@ -19,6 +21,53 @@ const YEARS: usize = 3;
 const YEAR_DUE_DAYS: i32 = 60;
 const QUARTER_DUE_DAYS: i32 = 45;
 
+/// Fetches all results that the companies of these shares filed with the SEC.
+/// Shares in India are left out. A company without any results is no problem.
+pub async fn from_sec(
+    store: &mut Store,
+    sec: &Sec,
+    shares: &[Listing],
+    out: &mut impl Write,
+) -> Result<Outcome> {
+    let mut outcome = Outcome::Good;
+    let there = |share: &&Listing| share.id.market() == Market::UnitedStates;
+    for share in shares.iter().filter(there) {
+        write!(out, "{}: ", share.symbol)?;
+        match sec.filings(share).await {
+            Ok(Filed { filings, newer }) => {
+                let new = store.replace_filings(&filings, newer.as_ref())?;
+                let latest = filings
+                    .iter()
+                    .max_by_key(|f| (f.period.end(), f.filed.date));
+                let latest = latest.map_or(String::new(), |filing| {
+                    let end = filing.period.end();
+                    format!(", the latest to {end}, filed {}", filing.filed.date)
+                });
+                writeln!(
+                    out,
+                    "{} filings from the SEC, {new} new{latest}",
+                    filings.len()
+                )?;
+                if let Some(newer) = newer {
+                    writeln!(out, "  {newer}")?;
+                }
+            }
+            Err(error) => {
+                writeln!(out, "no results: {error}")?;
+                let is_answer = matches!(
+                    error,
+                    SecError::UnknownCompany | SecError::OtherSymbol { .. } | SecError::NoResults
+                );
+                if !is_answer {
+                    outcome = Outcome::Problems;
+                }
+            }
+        }
+        out.flush()?;
+    }
+    Ok(outcome)
+}
+
 pub fn needed(
     store: &Store,
     name: &str,
@@ -27,9 +76,21 @@ pub fn needed(
     out: &mut impl Write,
 ) -> Result<Outcome> {
     let share = resolve(store, name)?;
-    let filings = store.filings(&share.isin)?;
+    let filings = store.filings(&share.id)?;
+    if share.id.market() == Market::UnitedStates {
+        writeln!(
+            out,
+            "{} ({})\n\n{} filings are stored. The results of companies in the United States come \
+             from the SEC by themselves: stockstar fetch {}",
+            share.name,
+            share.id,
+            filings.len(),
+            share.symbol
+        )?;
+        return Ok(Outcome::Good);
+    }
     let ends = period_ends(to_india_time(now).date());
-    writeln!(out, "{} ({}, {})\n", share.name, share.symbol, share.isin)?;
+    writeln!(out, "{} ({}, {})\n", share.name, share.symbol, share.id)?;
     let mut missing = 0;
     for end in &ends {
         let quarter = end.strftime("quarter to %-d %B %Y");
@@ -54,11 +115,17 @@ pub fn needed(
         )?;
         return Ok(Outcome::Good);
     }
-    let page = page(&share.symbol);
+    let (exchange, page, find) = if share.venue.on_nse() {
+        ("NSE", page(&share.symbol), String::new())
+    } else {
+        let code = share.bse_code.as_deref().unwrap_or(&share.symbol);
+        let find = format!(", look up {code}, and go to its financial results");
+        ("BSE", "https://www.bseindia.com".to_owned(), find)
+    };
     writeln!(
         out,
-        "\nThe exact figures are in the files that the company sent to NSE:\n  \
-         1. Open {page}\n  \
+        "\nThe exact figures are in the files that the company sent to {exchange}:\n  \
+         1. Open {page}{find}\n  \
          2. For each quarter above, take the consolidated row, or the standalone one if\n     \
             there is no other, and download its XBRL file. Keep the name of the file.\n  \
          3. Run: stockstar import\n     \

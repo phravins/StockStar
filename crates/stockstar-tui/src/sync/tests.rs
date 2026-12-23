@@ -10,11 +10,17 @@ use std::{
 };
 
 use flate2::{Compression, write::GzEncoder};
+use stockstar_core::{Basis, Metric};
+use stockstar_sources::sec::Sec;
 
 use super::*;
 use crate::{
     ImportArgs,
-    commands::{import, prices, shares},
+    commands::{
+        import,
+        prices::{self, Sources},
+        rate, results, shares, show,
+    },
     fake_server::FakeServer,
 };
 
@@ -24,15 +30,17 @@ const BANK: &str = include_str!("../../../stockstar-sources/tests/fixtures/bank_
 const UNKNOWN: &str = r#"{"errors":[{"errorCode":"UDAPI100011","message":"Invalid"}]}"#;
 
 /// The closing prices that the stand-in for Upstox knows for the company.
-type Market = Arc<Mutex<BTreeMap<Date, String>>>;
+type Closes = Arc<Mutex<BTreeMap<Date, String>>>;
 
-/// A store with one company, and a stand-in for Upstox.
+/// A store with one company, and a stand-in for all sources.
 struct Desk {
     store: Store,
     server: FakeServer,
-    market: Market,
+    market: Closes,
     /// The prices on BSE, which does not know the share while there are none.
-    bse: Market,
+    bse: Closes,
+    /// The prices of a share in the United States.
+    us: Closes,
     /// Days with a price on which the market was closed.
     closed: Arc<Mutex<BTreeSet<Date>>>,
     /// The HTTP status of the answers.
@@ -60,37 +68,93 @@ fn candles(market: &BTreeMap<Date, String>, path: &str) -> String {
     )
 }
 
-/// A list with the company and one more share.
-fn share_list() -> Vec<u8> {
-    let entry = |segment: &str, isin: &str, symbol: &str| {
+/// The answer of DoltHub, which has the days in the question.
+fn rows(market: &BTreeMap<Date, String>, path: &str) -> String {
+    let asked = market
+        .iter()
+        .filter(|(day, _)| path.contains(&day.to_string()));
+    let rows = asked.map(|(day, close)| {
         format!(
-            r#"{{"segment":"{segment}","isin":"{isin}","trading_symbol":"{symbol}","name":"{symbol} LTD"}}"#
+            r#"{{"date":"{day}","act_symbol":"EXMPL","open":"{close}","high":"{close}","low":"{close}","close":"{close}","volume":"9"}}"#
+        )
+    });
+    answer(&rows.collect::<Vec<_>>().join(","))
+}
+
+fn answer(rows: &str) -> String {
+    format!(
+        r#"{{"query_execution_status":"Success","query_execution_message":"","rows":[{rows}]}}"#
+    )
+}
+
+const US_LIST: &str = r#"[
+    {"segment":"US_EQ","trading_symbol":"EXMPL","name":"Example Inc.","foreign_exchange":"NASDAQ"},
+    {"segment":"US_EQ","trading_symbol":"AAPL","name":"Apple Inc.","foreign_exchange":"NASDAQ"},
+    {"segment":"US_EQ","trading_symbol":"ANOTHER","name":"Another Inc.","foreign_exchange":"NYSE"}
+]"#;
+
+/// Results of Apple with made-up amounts.
+const SEC_RESULTS: &str =
+    include_str!("../../../stockstar-sources/tests/fixtures/sec_company_facts.json");
+
+/// Shares in India: one on both exchanges, one only on NSE and one only on BSE.
+/// The company of the store has no real ISIN and so is left out.
+fn share_list() -> Vec<u8> {
+    let entry = |segment: &str, isin: &str, symbol: &str, code: &str| {
+        format!(
+            r#"{{"segment":"{segment}","isin":"{isin}","trading_symbol":"{symbol}","name":"{symbol} LTD","exchange_token":"{code}"}}"#
         )
     };
     let list = [
-        entry("NSE_EQ", "INE0SYNTH010", "EXAMPLEIND"),
-        entry("NSE_EQ", "INE002A01018", "ANOTHER"),
-        entry("BSE_EQ", "INE0SYNTH010", "EXAMPLEIND"),
+        entry("NSE_EQ", "INE0SYNTH010", "EXAMPLEIND", "77"),
+        entry("NSE_EQ", "INE002A01018", "ANOTHER", "78"),
+        entry("NSE_EQ", "INE789C01016", "BOTH", "79"),
+        entry("BSE_EQ", "INE789C01016", "BOTH", "500123"),
+        entry("BSE_EQ", "INE123A01012", "ONLYBSE", "512345"),
     ];
+    pack(&format!("[{}]", list.join(",")))
+}
+
+fn pack(text: &str) -> Vec<u8> {
     let mut packed = GzEncoder::new(Vec::new(), Compression::fast());
-    write!(packed, "[{}]", list.join(",")).unwrap();
+    packed.write_all(text.as_bytes()).unwrap();
     packed.finish().unwrap()
 }
 
 impl Desk {
     async fn new(prices: &[(&str, &str)]) -> Self {
-        let market: Market = Arc::default();
+        let market = Closes::default();
+        let us = Closes::default();
         let status = Arc::new(AtomicU16::new(200));
-        let (bse, closed) = (Market::default(), Arc::<Mutex<BTreeSet<Date>>>::default());
+        let (bse, closed) = (Closes::default(), Arc::<Mutex<BTreeSet<Date>>>::default());
         let (shared, code) = (Arc::clone(&market), Arc::clone(&status));
         let (other, shut) = (Arc::clone(&bse), Arc::clone(&closed));
+        let abroad = Arc::clone(&us);
         let server = FakeServer::start(move |path| {
             let status = code.load(Ordering::SeqCst);
             if status != 200 {
                 return (status, Vec::new());
             }
             let (nse, bse) = (shared.lock().unwrap(), other.lock().unwrap());
-            let body = if path.contains("/instruments/") {
+            let body = if path.contains("/instruments/exchange/US") {
+                return (200, pack(US_LIST));
+            } else if path.contains("FROM+split") {
+                answer("")
+            } else if path.contains("FROM+ohlcv") {
+                rows(&abroad.lock().unwrap(), path)
+            } else if path == "/submissions/CIK0000320193.json" {
+                r#"{"name":"Apple Inc.","sic":"3571","tickers":["AAPL"],"filings":{"recent":{
+                    "form":["10-Q"],"filingDate":["2026-01-30"],"reportDate":["2025-12-27"]}}}"#
+                    .into()
+            } else if path == "/api/xbrl/companyfacts/CIK0000320193.json" {
+                SEC_RESULTS.into()
+            } else if path.contains("BSE_EQ%7CINE123A01012")
+                || path.contains("BSE_EQ%7CINE789C01016")
+            {
+                candles(&bse, path)
+            } else if path.contains("NSE_EQ%7CINE789C01016") {
+                candles(&nse, path)
+            } else if path.contains("/instruments/") {
                 return (200, share_list());
             } else if path.contains("NSE_INDEX") {
                 let mut open = nse.clone();
@@ -111,6 +175,7 @@ impl Desk {
             server,
             market,
             bse,
+            us,
             closed,
             status,
         };
@@ -141,13 +206,40 @@ impl Desk {
         self.market.lock().unwrap().extend(prices);
     }
 
+    fn sources(&self) -> Sources {
+        let address = &self.server.address;
+        Sources {
+            upstox: Upstox::for_tests(address, Duration::from_millis(1)).unwrap(),
+            dolthub: DoltHub::for_tests(address).unwrap(),
+            sec: Sec::for_tests(address).unwrap(),
+        }
+    }
+
     /// Runs `fetch` for every company at the given time.
     async fn fetch(&mut self, now: &str, from: Option<&str>) -> (Outcome, String) {
-        let upstox = Upstox::for_tests(&self.server.address, Duration::from_millis(1)).unwrap();
+        self.fetch_these(&[], now, from).await
+    }
+
+    async fn fetch_these(
+        &mut self,
+        names: &[&str],
+        now: &str,
+        from: Option<&str>,
+    ) -> (Outcome, String) {
         let (now, from) = (now.parse().unwrap(), from.map(day));
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let sources = self.sources();
         let mut out = Vec::new();
-        let outcome = prices::fetch(&mut self.store, upstox, &[], false, from, now, &mut out).await;
+        let outcome =
+            prices::fetch(&mut self.store, sources, &names, false, from, now, &mut out).await;
         (outcome.unwrap(), String::from_utf8(out).unwrap())
+    }
+
+    /// What a command writes.
+    fn shown(&self, command: impl FnOnce(&Store, &mut Vec<u8>) -> Result<Outcome>) -> String {
+        let mut out = Vec::new();
+        command(&self.store, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
     }
 
     /// The day ranges that were asked for on NSE since the last call.
@@ -187,7 +279,7 @@ const FRIDAY: &str = "2025-06-06T06:00:00Z";
 
 #[test]
 fn a_day_is_complete_after_midnight_in_india() {
-    let last = |now: &str| last_complete_day(now.parse().unwrap()).to_string();
+    let last = |now: &str| last_complete_day(Market::India, now.parse().unwrap()).to_string();
     assert_eq!(last("2025-06-04T18:29:00Z"), "2025-06-03"); // 23:59 in India
     assert_eq!(last("2025-06-04T18:30:00Z"), "2025-06-04"); // midnight, a new day
 }
@@ -384,7 +476,7 @@ async fn a_price_from_a_day_without_trading_is_held_back() {
     let (outcome, text) = desk.fetch(THURSDAY, Some("2025-06-01")).await;
     assert_eq!(outcome, Outcome::Good);
     assert!(
-        text.contains("1 day held back, from 2025-06-03: NSE was closed"),
+        text.contains("1 day held back, from 2025-06-03: the exchanges were closed"),
         "{text}"
     );
     assert_eq!(desk.stored(), ["2025-06-02 100", "2025-06-04 99.05"]);
@@ -513,8 +605,7 @@ async fn a_price_far_from_bse_is_kept_and_named() {
 #[tokio::test]
 async fn any_share_on_the_list_can_be_searched_and_fetched() {
     let mut desk = Desk::new(&THREE_DAYS).await;
-    let upstox = || Upstox::for_tests(&desk.server.address, Duration::from_millis(1)).unwrap();
-    let (first, second, third) = (upstox(), upstox(), upstox());
+    let (first, second, third) = (desk.sources().upstox, desk.sources(), desk.sources());
     let now = THURSDAY.parse().unwrap();
     let mut out = Vec::new();
     let found = shares::search(&mut desk.store, &first, "another", now, &mut out).await;
@@ -530,7 +621,7 @@ async fn any_share_on_the_list_can_be_searched_and_fetched() {
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("ANOTHER: Upstox knows no share"), "{text}");
     assert!(
-        text.contains("1 shares brought up to date, 1 not"),
+        text.contains("2 shares brought up to date, 2 not"),
         "{text}"
     );
     assert_eq!(desk.stored().len(), 3);
@@ -539,7 +630,267 @@ async fn any_share_on_the_list_can_be_searched_and_fetched() {
     let unknown = prices::fetch(&mut desk.store, third, &names, false, None, now, &mut out);
     let error = unknown.await.unwrap_err().to_string();
     assert!(
-        error.contains("did you mean ANOTHER (ANOTHER LTD)?"),
+        error.contains("did you mean ANOTHER (ANOTHER LTD), US:ANOTHER (Another Inc.)?"),
         "{error}"
     );
+}
+
+/// The days with a close, as stored for any share.
+fn stored(desk: &Desk, share: &str) -> Vec<String> {
+    let bars = desk.store.latest_prices(&share.parse().unwrap(), 100);
+    let bars = bars.unwrap().into_iter();
+    bars.map(|b| format!("{} {} {}", b.bar.day, b.bar.close, b.source))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_share_only_on_bse_has_the_prices_of_bse() {
+    let mut desk = Desk::new(&THREE_DAYS).await;
+    desk.bse.lock().unwrap().extend([
+        (day("2025-06-02"), "10".to_owned()),
+        (day("2025-06-04"), "11".to_owned()),
+    ]);
+    // Its number on BSE is enough.
+    let from = Some("2025-06-01");
+    let (outcome, text) = desk.fetch_these(&["512345"], THURSDAY, from).await;
+    assert_eq!(outcome, Outcome::Good, "{text}");
+    assert_eq!(
+        text,
+        "ONLYBSE: 2 days stored, the last is 2025-06-04; up to date to 2025-06-04, only on BSE\n"
+    );
+    assert_eq!(
+        stored(&desk, "INE123A01012"),
+        ["2025-06-02 10 Upstox, BSE", "2025-06-04 11 Upstox, BSE"]
+    );
+    let now = THURSDAY.parse().unwrap();
+    let text = desk.shown(|store, out| prices::show(store, "ONLYBSE", 5, now, out));
+    let expected =
+        "Prices of BSE, the only exchange with this share; the market was open on 1 more";
+    assert!(text.contains(expected), "{text}");
+    assert!(!text.contains("Close on BSE"), "{text}");
+    let text = desk.shown(|store, out| results::needed(store, "ONLYBSE", false, now, out));
+    assert!(
+        text.contains("https://www.bseindia.com, look up 512345"),
+        "{text}"
+    );
+}
+
+/// Companies that begin on BSE often come to NSE later.
+#[tokio::test]
+async fn prices_of_nse_replace_those_of_bse_when_a_share_comes_there() {
+    let mut desk = Desk::new(&THREE_DAYS).await;
+    desk.bse
+        .lock()
+        .unwrap()
+        .extend([(day("2025-05-30"), "95".to_owned())]);
+    desk.bse
+        .lock()
+        .unwrap()
+        .extend(steady("2025-06-02", 3, "100"));
+    desk.fetch_these(&["BOTH"], THURSDAY, Some("2025-05-28"))
+        .await;
+    // As if it had been fetched when it was only on BSE.
+    let share: ShareId = "INE789C01016".parse().unwrap();
+    let upstox = desk.sources().upstox;
+    let isin = share.isin().unwrap();
+    let (first, last) = (day("2025-05-28"), day("2025-06-04"));
+    let fetches = upstox
+        .daily_prices(Exchange::Bse, &isin, first, last)
+        .await
+        .unwrap();
+    let update = PriceUpdate {
+        asked_from: first,
+        asked_to: last,
+        fetches,
+        replace: true,
+        rescaled_on: None,
+        other_closes: BTreeMap::new(),
+        disputed: Vec::new(),
+    };
+    desk.store.save_prices(&share, &update).unwrap();
+    assert_eq!(stored(&desk, "INE789C01016").len(), 4);
+    desk.trade(&[("2025-06-05", "98")]);
+    let (outcome, text) = desk.fetch_these(&["BOTH"], FRIDAY, None).await;
+    assert_eq!(outcome, Outcome::Good, "{text}");
+    assert_eq!(
+        stored(&desk, "INE789C01016"),
+        [
+            "2025-06-02 100 Upstox",
+            "2025-06-03 101.5 Upstox",
+            "2025-06-04 99.05 Upstox",
+            "2025-06-05 98 Upstox"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_close_on_bse_stands_beside_the_one_on_nse() {
+    let mut desk = Desk::new(&THREE_DAYS).await;
+    desk.bse
+        .lock()
+        .unwrap()
+        .extend([(day("2025-06-02"), "100.25".to_owned())]);
+    desk.fetch(THURSDAY, Some("2025-06-01")).await;
+    let now = THURSDAY.parse().unwrap();
+    let text = desk.shown(|store, out| prices::show(store, "EXAMPLEIND", 5, now, out));
+    let lines: Vec<Vec<&str>> = text
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert!(text.contains("Close on BSE"), "{text}");
+    let of = |day: &str| {
+        lines
+            .iter()
+            .find(|line| line.first() == Some(&day))
+            .unwrap()
+    };
+    assert_eq!(of("2025-06-02")[4..6], ["100.00", "100.25"]);
+    assert_eq!(of("2025-06-03")[4..6], ["101.50", "-"]);
+}
+
+#[test]
+fn a_day_is_complete_after_midnight_in_new_york() {
+    let last = |now: &str| last_complete_day(Market::UnitedStates, now.parse().unwrap());
+    assert_eq!(last("2025-06-05T04:59:00Z"), day("2025-06-03"));
+    assert_eq!(last("2025-06-05T05:00:00Z"), day("2025-06-04"));
+    // On Monday the last trading day is Friday.
+    assert_eq!(last("2025-06-09T12:00:00Z"), day("2025-06-06"));
+}
+
+#[tokio::test]
+async fn a_share_in_the_united_states_has_prices_and_results() {
+    let mut desk = Desk::new(&[]).await;
+    desk.us
+        .lock()
+        .unwrap()
+        .extend(THREE_DAYS.map(|(date, close)| (day(date), close.to_owned())));
+    let from = Some("2025-06-01");
+    let (outcome, text) = desk.fetch_these(&["exmpl", "AAPL"], THURSDAY, from).await;
+    assert_eq!(outcome, Outcome::Problems);
+    assert!(
+        text.contains("EXMPL: no results: the number of this company"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "AAPL: 2 filings from the SEC, 2 new, the latest to 2025-09-27, filed 2025-10-31"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "EXMPL: 3 days stored, the last is 2025-06-04; up to date to 2025-06-04, Nasdaq"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("AAPL: the source has no prices from"),
+        "{text}"
+    );
+    // One question for the prices of both shares.
+    let requests = desk.server.take_requests();
+    let asked = requests.iter().filter(|path| path.contains("FROM+ohlcv"));
+    assert_eq!(asked.count(), 1);
+    assert_eq!(
+        stored(&desk, "US:EXMPL"),
+        [
+            "2025-06-02 100 DoltHub",
+            "2025-06-03 101.5 DoltHub",
+            "2025-06-04 99.05 DoltHub"
+        ]
+    );
+
+    let apple = "US:AAPL".parse().unwrap();
+    let figures = desk
+        .store
+        .figures(&apple, Basis::Consolidated, None)
+        .unwrap();
+    let profit = figures
+        .iter()
+        .find(|f| f.figure.metric == Metric::NetProfitOwners);
+    assert_eq!(profit.unwrap().figure.value.to_string(), "110000000000");
+    let text = desk.shown(|store, out| show::figures(store, "aapl", None, None, out));
+    assert!(text.contains("USD 110,000.00 mn"), "{text}");
+    assert!(text.contains("0000000001-25-000020"), "{text}");
+    let note = "Note: newer results to 2025-12-27, filed 2026-01-30 as form 10-Q, are at the SEC";
+    assert!(text.contains(note), "{text}");
+    let now: Timestamp = THURSDAY.parse().unwrap();
+    let text = desk.shown(|store, out| prices::show(store, "EXMPL", 5, now, out));
+    assert!(text.contains("3 days of prices in USD"), "{text}");
+    assert!(!text.contains("STALE"), "{text}");
+    let error = rate::one(&desk.store, "AAPL", None, now, &mut Vec::new()).unwrap_err();
+    assert!(
+        error.to_string().contains("only companies in India"),
+        "{error}"
+    );
+    let text = desk.shown(|store, out| rate::all(store, None, now, out));
+    assert!(text.contains("2 in the United States"), "{text}");
+}
+
+/// The source has the prices of a day some hours after the exchanges close,
+/// and none on a holiday.
+#[tokio::test]
+async fn late_days_in_the_united_states_are_asked_for_again() {
+    let mut desk = Desk::new(&[]).await;
+    let share = "US:EXMPL";
+    desk.us
+        .lock()
+        .unwrap()
+        .extend(steady("2025-06-02", 2, "100"));
+    desk.fetch_these(&[share], THURSDAY, Some("2025-06-01"))
+        .await;
+    let asked_to = |desk: &Desk| {
+        let history = desk.store.price_history(&share.parse().unwrap());
+        history.unwrap().unwrap().asked_to.to_string()
+    };
+    assert_eq!(asked_to(&desk), "2025-06-03");
+    desk.us
+        .lock()
+        .unwrap()
+        .extend(steady("2025-06-04", 1, "101"));
+    desk.fetch_these(&[share], THURSDAY, None).await;
+    assert_eq!(asked_to(&desk), "2025-06-04");
+    // Nothing comes any more, as when a share is no longer listed.
+    desk.fetch_these(&[share], "2025-06-20T12:00:00Z", None)
+        .await;
+    assert_eq!(asked_to(&desk), "2025-06-14");
+    assert_eq!(stored(&desk, share).len(), 3);
+}
+
+/// Halved prices of known days show a split, so everything is fetched again.
+#[tokio::test]
+async fn a_split_in_the_united_states_changes_the_whole_history() {
+    let mut desk = Desk::new(&[]).await;
+    let share = "US:EXMPL";
+    desk.us
+        .lock()
+        .unwrap()
+        .extend(steady("2025-01-01", 155, "100"));
+    desk.fetch_these(&[share], THURSDAY, Some("2025-01-01"))
+        .await;
+    let count = stored(&desk, share).len();
+    desk.us
+        .lock()
+        .unwrap()
+        .extend(steady("2025-01-01", 156, "50"));
+    let (outcome, text) = desk.fetch_these(&[share], FRIDAY, None).await;
+    assert_eq!(outcome, Outcome::Good);
+    assert!(
+        text.contains("past prices have changed at the source"),
+        "{text}"
+    );
+    let now = stored(&desk, share);
+    assert_eq!(now.len(), count.min(99) + 1);
+    assert!(now.iter().all(|bar| bar.contains(" 50 ")), "{now:?}");
+}
+
+#[tokio::test]
+async fn a_symbol_stands_for_the_share_in_india_first() {
+    let mut desk = Desk::new(&THREE_DAYS).await;
+    desk.fetch(THURSDAY, Some("2025-06-01")).await;
+    let id = |name: &str| shares::resolve(&desk.store, name).unwrap().id.to_string();
+    assert_eq!(id("ANOTHER"), "INE002A01018");
+    assert_eq!(id("us:another"), "US:ANOTHER");
+    assert_eq!(id("500123"), "INE789C01016");
+    assert_eq!(id("AAPL"), "US:AAPL");
 }

@@ -15,7 +15,9 @@ pub enum Period {
     Duration { start: Date, end: Date },
 }
 
-/// How long a duration is, counted in whole calendar months.
+/// How long a duration is, counted in whole calendar months. Many companies
+/// outside India close their books on the same weekday every year, so whole
+/// weeks count too: a year then has 52 or 53 of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeriodLength {
     Quarter,
@@ -72,8 +74,20 @@ impl Period {
         } else if is(12) {
             PeriodLength::Year
         } else {
-            PeriodLength::Other
+            by_weeks(start, end)
         })
+    }
+}
+
+fn by_weeks(start: Date, end: Date) -> PeriodLength {
+    let days = (end - start).get_days() + 1;
+    match (days % 7, days / 7) {
+        // Some companies have one longer quarter each year, of 16 or 17 weeks.
+        (0, 12..=14 | 16 | 17) => PeriodLength::Quarter,
+        (0, 24..=28) => PeriodLength::HalfYear,
+        (0, 36..=40) => PeriodLength::NineMonths,
+        (0, 52 | 53) => PeriodLength::Year,
+        _ => PeriodLength::Other,
     }
 }
 
@@ -146,6 +160,13 @@ mod tests {
             ("2023-04-01..2024-03-31", PeriodLength::Year),
             ("2023-03-01..2024-02-29", PeriodLength::Year),
             ("2025-04-02..2025-06-30", PeriodLength::Other),
+            // Weeks, as Apple and Costco count them.
+            ("2024-09-29..2025-09-27", PeriodLength::Year),
+            ("2022-09-25..2023-09-30", PeriodLength::Year),
+            ("2024-09-29..2024-12-28", PeriodLength::Quarter),
+            ("2024-09-29..2025-03-29", PeriodLength::HalfYear),
+            ("2024-09-29..2025-06-28", PeriodLength::NineMonths),
+            ("2025-05-12..2025-08-31", PeriodLength::Quarter),
         ];
         for (raw, expected) in cases {
             assert_eq!(period(raw).length(), Some(expected), "{raw}");

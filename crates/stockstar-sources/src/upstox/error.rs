@@ -1,10 +1,12 @@
 use thiserror::Error;
 
+use crate::http::HttpError;
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum UpstoxError {
     #[error(
-        "Upstox knows no share with this ISIN; a share gets a new ISIN after a split, and one \
-         that trades only on BSE is not covered"
+        "Upstox knows no share with this ISIN on this exchange; a share gets a new ISIN after a \
+         split"
     )]
     UnknownShare,
     #[error("Upstox refused the request: {message} ({code})")]
@@ -17,19 +19,12 @@ pub enum UpstoxError {
     BadResponse(String),
 }
 
-impl UpstoxError {
-    pub(super) fn network(error: reqwest::Error) -> Self {
-        let mut text = error.to_string();
-        let mut cause = std::error::Error::source(&error);
-        while let Some(inner) = cause {
-            text = format!("{text}: {inner}");
-            cause = inner.source();
+impl From<HttpError> for UpstoxError {
+    fn from(error: HttpError) -> Self {
+        match error {
+            HttpError::Unavailable(status) => Self::Unavailable(status),
+            HttpError::Network(reason) => Self::Network(reason),
+            HttpError::TooLarge => Self::BadResponse("it is too large".to_owned()),
         }
-        Self::Network(text)
-    }
-
-    /// Whether the same request may work a moment later.
-    pub(super) fn is_passing(&self) -> bool {
-        matches!(self, Self::Unavailable(_) | Self::Network(_))
     }
 }

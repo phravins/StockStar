@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use jiff::{Timestamp, ToSpan};
 use rust_decimal::{Decimal, RoundingStrategy};
 use stockstar_core::{
-    Basis,
+    Basis, Market,
     rating::{
         Assessment, CheckKind, CheckState, Evidence, Reading, Score, Unit, Verdict, YEARS, assess,
     },
@@ -15,8 +15,14 @@ use stockstar_store::{CompanySummary, Store};
 use super::show::{figures_in_force, find, write_heading};
 use crate::{
     Outcome,
-    format::{amount, group_indian},
+    format::{amount, price},
 };
+
+/// The rules are made for results in India, and the prices of shares in the
+/// United States come from a source that nobody vouches for.
+fn is_rated(company: &CompanySummary) -> bool {
+    company.share.market() == Market::India
+}
 
 /// Rates a company from what is stored. Gives `None` when it has no figures on
 /// the basis.
@@ -26,7 +32,7 @@ pub(super) fn rate(
     basis: Option<Basis>,
     now: Timestamp,
 ) -> Result<Option<(Basis, Assessment)>> {
-    let Some(kind) = company.entity_kind else {
+    let Some(kind) = company.entity_kind.filter(|_| is_rated(company)) else {
         return Ok(None);
     };
     let Some((basis, figures)) = figures_in_force(store, company, basis, None)? else {
@@ -34,12 +40,12 @@ pub(super) fn rate(
     };
     let today = to_india_time(now).date();
     let first = today.saturating_sub((YEARS as i64).years());
-    let history = store.price_history(&company.isin)?;
+    let history = store.price_history(&company.share)?;
     let assessment = assess(&Evidence {
         kind,
         basis,
         figures: &figures,
-        prices: &store.prices_since(&company.isin, first)?,
+        prices: &store.prices_since(&company.share, first)?,
         prices_to: history.as_ref().map(|h| h.asked_to),
         rescaled_on: history.and_then(|h| h.rescaled_on),
         today,
@@ -54,15 +60,23 @@ pub fn all(
     now: Timestamp,
     out: &mut impl Write,
 ) -> Result<Outcome> {
-    let (companies, without): (Vec<_>, Vec<_>) = store
-        .companies()?
+    let (companies, elsewhere): (Vec<_>, Vec<_>) =
+        store.companies()?.into_iter().partition(is_rated);
+    let (companies, without): (Vec<_>, Vec<_>) = companies
         .into_iter()
         .partition(|company| company.filings > 0);
+    let elsewhere = match elsewhere.len() {
+        0 => String::new(),
+        count => format!("{count} in the United States: {NOT_IN_US}"),
+    };
     if companies.is_empty() {
         writeln!(
             out,
             "No results are stored yet, so there is nothing to rate. See: stockstar results SYMBOL"
         )?;
+        if !elsewhere.is_empty() {
+            writeln!(out, "{elsewhere}")?;
+        }
         return Ok(Outcome::Good);
     }
     writeln!(
@@ -71,7 +85,7 @@ pub fn all(
         "Symbol", "Rating", "Points", "Year to", "Prices to"
     )?;
     for company in companies {
-        let symbol = company.symbol.as_deref().unwrap_or(company.isin.as_str());
+        let symbol = company.symbol.as_deref().unwrap_or(company.share.as_str());
         let Some((_, assessment)) = rate(store, &company, basis, now)? else {
             writeln!(out, "{symbol:<14}no figures on this basis")?;
             continue;
@@ -124,10 +138,14 @@ pub fn all(
             "\n{count} prices but no results and cannot be rated yet"
         )?;
     }
+    if !elsewhere.is_empty() {
+        writeln!(out, "\n{elsewhere}")?;
+    }
     writeln!(out, "\n{NOT_ADVICE}")?;
     Ok(Outcome::Good)
 }
 
+const NOT_IN_US: &str = "only companies in India are rated so far";
 const NOT_ADVICE: &str = "Stars come from fixed rules and are not investment advice.";
 
 /// The full account of one rating: every measure, check and value behind it.
@@ -140,8 +158,16 @@ pub fn one(
 ) -> Result<Outcome> {
     let company = find(store, company)?;
     let Some((used, assessment)) = rate(store, &company, basis, now)? else {
+        if !is_rated(&company) {
+            bail!(
+                "{} is listed in the United States, and {NOT_IN_US}; see its results with \
+                 `stockstar show {}`",
+                company.name,
+                company.share
+            );
+        }
         if company.filings == 0 {
-            let symbol = company.symbol.as_deref().unwrap_or(company.isin.as_str());
+            let symbol = company.symbol.as_deref().unwrap_or(company.share.as_str());
             bail!(
                 "no results are stored for {}; see which ones are needed with `stockstar results {symbol}`",
                 company.name
@@ -166,14 +192,14 @@ pub fn one(
             for reason in reasons {
                 writeln!(out, "  - {reason}")?;
             }
-            let filings = store.filings(&company.isin)?;
+            let filings = store.filings(&company.share)?;
             if filings.iter().any(|filing| !filing.held.is_empty()) {
                 writeln!(out, "Some figures were held back: see `stockstar filings`")?;
             }
             if basis.is_none()
                 && used == Basis::Consolidated
                 && !store
-                    .figures(&company.isin, Basis::Standalone, None)?
+                    .figures(&company.share, Basis::Standalone, None)?
                     .is_empty()
             {
                 writeln!(out, "Standalone figures are stored too: --basis standalone")?;
@@ -244,7 +270,7 @@ fn write_sources(assessment: &Assessment, out: &mut impl Write) -> Result<()> {
         )?;
     }
     for (day, close) in closes {
-        let price = format!("INR {}", group_indian(*close));
+        let price = format!("INR {}", price(*close, Market::India));
         writeln!(
             out,
             "  {:<30}{:<22}{price:>22}",

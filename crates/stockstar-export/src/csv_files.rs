@@ -11,10 +11,10 @@ use crate::{
 /// exact values without separators, and days as 2026-03-31.
 pub fn csv_files(report: &Report) -> Result<Vec<(&'static str, Vec<u8>)>, ExportError> {
     let mut files = Vec::new();
-    if let Some(table) = tables::daily_prices(&report.prices, usize::MAX) {
+    if let Some(table) = tables::daily_prices(report, usize::MAX) {
         files.push(("prices", write(&table)?));
     }
-    if let Some(table) = tables::filed_values(&report.figures) {
+    if let Some(table) = tables::filed_values(report) {
         files.push(("results", write(&table)?));
     }
     if let Some(assessment) = &report.assessment {

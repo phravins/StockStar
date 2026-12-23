@@ -2,12 +2,13 @@
 
 use jiff::{ToSpan, civil::Date};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
-use stockstar_core::{DailyBar, group_indian};
+use stockstar_core::{DailyBar, Market};
 
 use super::{
     fonts::Weight,
     page::{BLUE, GREY, INK, LEFT, LINE, Mark, ORANGE, Pages, RIGHT},
 };
+use crate::sign;
 
 const YEARS: i32 = 5;
 const HEIGHT: f32 = 158.0;
@@ -17,7 +18,7 @@ const SIZE: f32 = 7.5;
 const LONGEST_GAP: i32 = 21;
 
 /// `bars` are on one scale, oldest first.
-pub fn draw(pages: &mut Pages, bars: &[DailyBar]) {
+pub fn draw(pages: &mut Pages, bars: &[DailyBar], market: Market) {
     let Some(last) = bars.last() else {
         return;
     };
@@ -46,7 +47,8 @@ pub fn draw(pages: &mut Pages, bars: &[DailyBar]) {
         &format!("Closing price from {}", first_day.strftime("%B %Y")),
         HEIGHT + 30.0,
     );
-    legend(pages, !averages.is_empty());
+    let name = format!("Closing price, {}", sign(market.currency()));
+    legend(pages, &name, !averages.is_empty());
     let values = || closes.iter().chain(&averages).map(|(_, value)| *value);
     let low = values().fold(f64::INFINITY, f64::min);
     let high = values().fold(f64::NEG_INFINITY, f64::max);
@@ -55,14 +57,16 @@ pub fn draw(pages: &mut Pages, bars: &[DailyBar]) {
 
     let label = |value: f64| {
         let places = if step < 1.0 { 2 } else { 0 };
-        group_indian(Decimal::try_from(value).unwrap_or_default(), places)
+        market
+            .digits()
+            .group(Decimal::try_from(value).unwrap_or_default(), places)
     };
     let labels: Vec<String> = (0..=count).map(|i| label(from + step * i as f64)).collect();
     let widest = labels
         .iter()
         .map(|text| pages.fonts.width(text, SIZE, Weight::Regular));
     let left = LEFT + widest.fold(0.0, f32::max) + 6.0;
-    let price = group_indian(last.close, 2);
+    let price = market.digits().group(last.close, 2);
     let right = RIGHT - pages.fonts.width(&price, SIZE + 1.0, Weight::Bold) - 8.0;
     let (top, bottom) = (pages.y + 10.0, pages.y + 10.0 + HEIGHT);
 
@@ -136,12 +140,12 @@ pub fn draw(pages: &mut Pages, bars: &[DailyBar]) {
 }
 
 /// Names the two lines, at the right end of the heading.
-fn legend(pages: &mut Pages, average: bool) {
+fn legend(pages: &mut Pages, closes: &str, average: bool) {
     let y = pages.y;
     pages.y = y - 4.0;
     let mut right = RIGHT;
     let average = average.then_some(("Average of 200 days", ORANGE));
-    for (name, color) in average.into_iter().chain([("Closing price, ₹", BLUE)]) {
+    for (name, color) in average.into_iter().chain([(closes, BLUE)]) {
         pages.text_to(right, name, SIZE, Weight::Regular, GREY);
         let x = right - pages.fonts.width(name, SIZE, Weight::Regular) - 5.0;
         let points = vec![(x - 14.0, y - 6.5), (x, y - 6.5)];

@@ -1,6 +1,6 @@
 use jiff::civil::Date;
 use rust_decimal::Decimal;
-use stockstar_core::group_indian;
+use stockstar_core::Digits;
 
 /// One value of a table. Every kind of file writes it in its own way, so the
 /// files cannot disagree.
@@ -23,15 +23,15 @@ impl Cell {
     }
 
     /// The cell as people read it.
-    pub fn to_text(&self) -> String {
+    pub fn to_text(&self, digits: Digits) -> String {
         match self {
             Self::Empty => String::new(),
             Self::Text(text) => text.clone(),
             Self::Day(day) => long_day(*day),
-            Self::Count(count) => group_indian(Decimal::from(*count), 0),
-            Self::Number(value, places) => group_indian(*value, *places),
-            Self::Percent(value) => group_indian(*value, 2) + "%",
-            Self::Times(value) => group_indian(*value, 2) + "x",
+            Self::Count(count) => digits.group(Decimal::from(*count), 0),
+            Self::Number(value, places) => digits.group(*value, *places),
+            Self::Percent(value) => digits.group(*value, 2) + "%",
+            Self::Times(value) => digits.group(*value, 2) + "x",
         }
     }
 }
@@ -99,6 +99,7 @@ impl From<Vec<Cell>> for Row {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Table {
     pub title: &'static str,
+    pub digits: Digits,
     /// What a reader has to know, for example the unit.
     pub note: String,
     pub columns: Vec<Column>,

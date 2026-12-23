@@ -1,21 +1,33 @@
 use rust_decimal::Decimal;
-use stockstar_core::{Currency, Figure, Metric, MetricKind};
+use stockstar_core::{Currency, Figure, Market, Metric, MetricKind, group_indian, group_thousands};
 
-/// Writes a figure for reading: rupee amounts in crore, everything else in full.
+/// Writes a figure for reading: rupee amounts in crore, those in other
+/// currencies in millions, and amounts per share in full.
 pub fn amount(figure: &Figure) -> String {
     let per_share =
         figure.metric.kind() == MetricKind::PerShare || figure.metric == Metric::FaceValue;
-    match (figure.currency == Currency::INR, per_share) {
-        (true, true) => format!("INR {}", group_indian(figure.value)),
+    let currency = figure.currency;
+    match (currency == Currency::INR, per_share) {
+        (true, true) => format!("INR {}", group_indian(figure.value, 2)),
         (true, false) => {
             let crore = figure.value / Decimal::from(10_000_000);
-            format!("INR {} cr", group_indian(crore))
+            format!("INR {} cr", group_indian(crore, 2))
         }
-        (false, _) => format!("{} {}", figure.currency, figure.value),
+        (false, true) => format!("{currency} {}", group_thousands(figure.value, 2)),
+        (false, false) => {
+            let million = figure.value / Decimal::from(1_000_000);
+            format!("{currency} {} mn", group_thousands(million, 2))
+        }
     }
 }
 
-/// Two decimals with Indian digit groups, for example 3,32,861.00.
-pub fn group_indian(value: Decimal) -> String {
-    stockstar_core::group_indian(value, 2)
+/// A price with two decimals, or more where the price has them because the
+/// share costs very little.
+pub fn price(value: Decimal, market: Market) -> String {
+    let places = if value.abs() < Decimal::ONE {
+        value.normalize().scale().clamp(2, 4)
+    } else {
+        2
+    };
+    market.digits().group(value, places)
 }

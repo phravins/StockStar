@@ -1,56 +1,92 @@
 //! Turns a report into tables.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::{ToSpan, civil::Date};
 use rust_decimal::Decimal;
 use stockstar_core::{
-    Currency, DailyBar, Figure, Metric, MetricKind, Period, PeriodLength, StoredFigure,
+    Currency, DailyBar, Digits, Figure, Market, Metric, MetricKind, Period, PeriodLength,
+    StoredFigure,
     rating::{
         Assessment, CheckKind, CheckState, Measure, Reading, Score, Unit, Verdict, since_last_jump,
     },
 };
 
 use crate::{
-    Report,
+    Report, sign,
     table::{Cell, Column, Row, Table, long_day},
 };
 
 const CRORE: Decimal = Decimal::from_parts(10_000_000, 0, 0, false, 0);
+const MILLION: Decimal = Decimal::from_parts(1_000_000, 0, 0, false, 0);
+
+/// The unit in which large amounts of a report are written.
+struct Money {
+    currency: Currency,
+    size: Decimal,
+    /// For example "₹ crore".
+    label: String,
+}
+
+impl Money {
+    /// The currency that most figures have is the one of the company's books.
+    fn of(report: &Report) -> Self {
+        let mut counts: BTreeMap<String, (usize, Currency)> = BTreeMap::new();
+        for stored in &report.figures {
+            let currency = stored.figure.currency;
+            counts
+                .entry(currency.to_string())
+                .or_insert((0, currency))
+                .0 += 1;
+        }
+        let most = counts.into_values().max_by_key(|(count, _)| *count);
+        let currency = most.map_or(report.market().currency(), |(_, currency)| currency);
+        let (size, word) = match report.market() {
+            Market::India => (CRORE, "crore"),
+            Market::UnitedStates => (MILLION, "million"),
+        };
+        Self {
+            currency,
+            size,
+            label: format!("{} {word}", sign(currency)),
+        }
+    }
+}
 
 /// A number worth knowing first.
 pub struct KeyNumber {
     pub label: String,
     pub value: Cell,
-    /// Whether the value is money, which gets a rupee sign.
-    pub rupees: bool,
+    /// The currency of the value, if it is money.
+    pub sign: Option<String>,
     pub note: String,
 }
 
 pub fn key_numbers(report: &Report) -> Vec<KeyNumber> {
     let mut numbers = Vec::new();
-    let mut add = |label: &str, value: Cell, rupees: bool, note: String| {
+    let mut add = |label: &str, value: Cell, sign: Option<String>, note: String| {
         let label = label.to_owned();
         numbers.push(KeyNumber {
             label,
             value,
-            rupees,
+            sign,
             note,
         });
     };
-    let (bars, _) = since_last_jump(&report.prices);
+    let price = || Some(sign(report.market().currency()));
+    let (bars, _) = since_last_jump(&report.prices, report.market());
     if let Some(last) = bars.last() {
         add(
             "Last close",
             Cell::Number(last.close, 2),
-            true,
+            price(),
             long_day(last.day),
         );
         let year = year_before(bars, last.day);
         let change = year.and_then(|year| percent_change(year.close, last.close));
         if let (Some(year), Some(change)) = (year, change) {
             let since = format!("since {}", long_day(year.day));
-            add("Change in one year", Cell::Percent(change), false, since);
+            add("Change in one year", Cell::Percent(change), None, since);
         }
         let start = last.day.saturating_sub(1.year());
         let recent = || bars.iter().filter(|bar| bar.day > start);
@@ -58,7 +94,7 @@ pub fn key_numbers(report: &Report) -> Vec<KeyNumber> {
             add(
                 "Highest in one year",
                 Cell::Number(bar.high, 2),
-                true,
+                price(),
                 long_day(bar.day),
             );
         }
@@ -66,19 +102,22 @@ pub fn key_numbers(report: &Report) -> Vec<KeyNumber> {
             add(
                 "Lowest in one year",
                 Cell::Number(bar.low, 2),
-                true,
+                price(),
                 long_day(bar.day),
             );
         }
     }
     let Some(assessment) = &report.assessment else {
+        for (label, value, sign, note) in latest_year(report) {
+            add(label, value, Some(sign), note);
+        }
         return numbers;
     };
     if let Some(value) = market_value(report, assessment) {
         add(
             "Market value",
             Cell::Number(value, 0),
-            true,
+            price(),
             "crore, all shares".into(),
         );
     }
@@ -94,11 +133,52 @@ pub fn key_numbers(report: &Report) -> Vec<KeyNumber> {
         if let Some(score) = scores().find(|score| score.measure == measure) {
             let value = reading(score);
             if value != Cell::Empty {
-                add(label, value, false, year.clone().unwrap_or_default());
+                add(label, value, None, year.clone().unwrap_or_default());
             }
         }
     }
     numbers
+}
+
+/// The results of the latest year, for a company without a rating.
+fn latest_year(report: &Report) -> Vec<(&'static str, Cell, String, String)> {
+    let money = Money::of(report);
+    let figures = || report.figures.iter().map(|stored| &stored.figure);
+    let of_a_year = figures().filter(|figure| figure.period.length() == Some(PeriodLength::Year));
+    let Some(year) = of_a_year
+        .map(|figure| figure.period)
+        .max_by_key(Period::end)
+    else {
+        return Vec::new();
+    };
+    let find = |metrics: &[Metric]| {
+        let of = |metric: &Metric| {
+            figures().find(|figure| {
+                (figure.metric, figure.period, figure.currency) == (*metric, year, money.currency)
+            })
+        };
+        metrics.iter().find_map(of)
+    };
+    let end = long_day(year.end());
+    let word = money.label.rsplit(' ').next().unwrap_or_default();
+    let mut found = Vec::new();
+    for (label, metrics) in [
+        ("Revenue", &[Metric::Revenue, Metric::InterestEarned][..]),
+        ("Net profit", &[Metric::NetProfitOwners, Metric::NetProfit]),
+        ("Diluted EPS", &[Metric::DilutedEps]),
+    ] {
+        let Some(figure) = find(metrics) else {
+            continue;
+        };
+        let (value, note) = if is_per_share(figure.metric) {
+            (Cell::Number(figure.value, 2), format!("year to {end}"))
+        } else {
+            let value = Cell::Number(figure.value / money.size, 0);
+            (value, format!("{word}, year to {end}"))
+        };
+        found.push((label, value, sign(money.currency), note));
+    }
+    found
 }
 
 /// The close one year before a day, or the last one before that.
@@ -185,13 +265,14 @@ pub fn rating(assessment: &Assessment) -> Table {
         Column::right("Weight"),
         Column::long("Remark"),
     ];
-    let no_remark = |row: &Row| row.cells[4].to_text().is_empty();
+    let no_remark = |row: &Row| row.cells[4].to_text(Digits::Indian).is_empty();
     if rows.iter().all(no_remark) {
         columns.pop();
         rows.iter_mut().for_each(|row| row.cells.truncate(4));
     }
     Table {
         title: "How the rating came about",
+        digits: Digits::Indian,
         note: String::new(),
         columns,
         rows,
@@ -207,7 +288,10 @@ pub fn verdict(assessment: &Assessment) -> String {
             } else {
                 ""
             };
-            format!("{} of 5{cap}", Cell::Number(*points, 2).to_text())
+            format!(
+                "{} of 5{cap}",
+                Cell::Number(*points, 2).to_text(Digits::Indian)
+            )
         }
         Verdict::NotRated { .. } => "No rating".to_owned(),
     }
@@ -267,6 +351,7 @@ pub fn statement(report: &Report, which: Statement, most: usize) -> Option<Table
     if periods.is_empty() {
         return None;
     }
+    let money = Money::of(report);
     let value = |metric: Metric, period: &Period| {
         let at_end = Period::Instant(period.end());
         let found = figures().find(|figure| {
@@ -274,11 +359,11 @@ pub fn statement(report: &Report, which: Statement, most: usize) -> Option<Table
         });
         match found {
             None => Cell::Empty,
-            Some(figure) if figure.currency != Currency::INR => {
+            Some(figure) if figure.currency != money.currency => {
                 Cell::text(format!("{} {}", figure.currency, figure.value))
             }
             Some(figure) if is_per_share(metric) => Cell::Number(figure.value, 2),
-            Some(figure) => Cell::Number(figure.value / CRORE, 2),
+            Some(figure) => Cell::Number(figure.value / money.size, 2),
         }
     };
     let metrics = Metric::ALL.iter().copied();
@@ -289,8 +374,11 @@ pub fn statement(report: &Report, which: Statement, most: usize) -> Option<Table
             if values.iter().all(|value| *value == Cell::Empty) {
                 return None;
             }
-            let unit = if is_per_share(metric) { " (₹)" } else { "" };
-            let mut cells = vec![Cell::Text(metric.label().to_owned() + unit)];
+            let mut label = metric.label().to_owned();
+            if is_per_share(metric) {
+                label += &format!(" ({})", sign(money.currency));
+            }
+            let mut cells = vec![Cell::Text(label)];
             cells.extend(values);
             Some(Row {
                 cells,
@@ -304,7 +392,7 @@ pub fn statement(report: &Report, which: Statement, most: usize) -> Option<Table
                 ),
             })
         });
-    let mut columns = vec![Column::left("₹ crore")];
+    let mut columns = vec![Column::left(money.label.clone())];
     columns.extend(
         periods
             .iter()
@@ -313,9 +401,14 @@ pub fn statement(report: &Report, which: Statement, most: usize) -> Option<Table
     let basis = report
         .basis
         .map_or(String::new(), |basis| format!("{basis} figures. "));
+    let mut note = basis + which.note();
+    if let Some(newer) = &report.newer {
+        note += &format!(" Note: {newer}.");
+    }
     Some(Table {
         title: which.title(),
-        note: basis + which.note(),
+        digits: report.digits(),
+        note,
         columns,
         rows: rows.collect(),
     })
@@ -326,7 +419,8 @@ fn is_per_share(metric: Metric) -> bool {
 }
 
 /// One line for each calendar year, the latest first.
-pub fn price_years(bars: &[DailyBar]) -> Option<Table> {
+pub fn price_years(report: &Report) -> Option<Table> {
+    let bars = &report.prices;
     let first_day = bars.first()?.day;
     let mut rows = Vec::new();
     let mut before: Option<Decimal> = None;
@@ -352,8 +446,10 @@ pub fn price_years(bars: &[DailyBar]) -> Option<Table> {
     let last_day = bars.last()?.day;
     Some(Table {
         title: "Prices by year",
+        digits: report.digits(),
         note: format!(
-            "In ₹, from {} to {}. The change is from the last close of the year before.",
+            "In {}, from {} to {}. The change is from the last close of the year before.",
+            sign(report.market().currency()),
             long_day(first_day),
             long_day(last_day)
         ),
@@ -372,14 +468,16 @@ pub fn price_years(bars: &[DailyBar]) -> Option<Table> {
 }
 
 /// One line for each trading day, the latest first.
-pub fn daily_prices(bars: &[DailyBar], most: usize) -> Option<Table> {
+pub fn daily_prices(report: &Report, most: usize) -> Option<Table> {
+    let bars = &report.prices;
     let last = bars.last()?;
+    let has_bse = !report.bse_closes.is_empty();
     let start = bars.len().saturating_sub(most);
     let rows = (start..bars.len()).rev().map(|index| {
         let bar = &bars[index];
         let before = index.checked_sub(1).map(|index| bars[index].close);
         let change = before.and_then(|before| percent_change(before, bar.close));
-        Row::from(vec![
+        let mut cells = vec![
             Cell::Day(bar.day),
             Cell::Number(bar.open, 2),
             Cell::Number(bar.high, 2),
@@ -387,24 +485,35 @@ pub fn daily_prices(bars: &[DailyBar], most: usize) -> Option<Table> {
             Cell::Number(bar.close, 2),
             change.map_or(Cell::Empty, Cell::Percent),
             Cell::Count(bar.volume),
-        ])
+        ];
+        if has_bse {
+            let there = report.bse_closes.get(&bar.day);
+            cells.push(there.map_or(Cell::Empty, |close| Cell::Number(*close, 2)));
+        }
+        Row::from(cells)
     });
+    let mut columns = vec![
+        Column::left("Day"),
+        Column::right("Open"),
+        Column::right("High"),
+        Column::right("Low"),
+        Column::right("Close"),
+        Column::right("Change"),
+        Column::right("Volume"),
+    ];
+    if has_bse {
+        columns.push(Column::right("Close on BSE"));
+    }
     Some(Table {
         title: "Daily prices",
+        digits: report.digits(),
         note: format!(
-            "In ₹, the last {} trading days to {}.",
+            "In {}, the last {} trading days to {}.",
+            sign(report.market().currency()),
             bars.len() - start,
             long_day(last.day)
         ),
-        columns: vec![
-            Column::left("Day"),
-            Column::right("Open"),
-            Column::right("High"),
-            Column::right("Low"),
-            Column::right("Close"),
-            Column::right("Change"),
-            Column::right("Volume"),
-        ],
+        columns,
         rows: rows.collect(),
     })
 }
@@ -420,6 +529,7 @@ pub fn checks(assessment: &Assessment) -> Table {
     };
     Table {
         title: "Checks of the results",
+        digits: Digits::Indian,
         note: String::new(),
         columns: vec![
             Column::left("Check"),
@@ -434,7 +544,7 @@ pub fn checks(assessment: &Assessment) -> Table {
 pub fn price_checks(report: &Report) -> Option<Table> {
     let quality = &report.quality;
     let (first, last) = quality.asked?;
-    let (_, jump) = since_last_jump(&report.prices);
+    let (_, jump) = since_last_jump(&report.prices, report.market());
     let count = |count: usize| Cell::Count(count as u64);
     let row = |label: &str, value: Cell, detail: String| {
         Row::from(vec![Cell::text(label), value, Cell::Text(detail)])
@@ -446,36 +556,60 @@ pub fn price_checks(report: &Report) -> Option<Table> {
             format!("asked for from {} to {}", long_day(first), long_day(last)),
         ),
         row(
-            "Days compared",
-            Cell::Count(u64::from(quality.compared_days)),
-            "that also have a price on BSE".into(),
-        ),
-        row(
-            "Days far apart",
-            count(quality.disputed.len()),
-            "from the price on BSE, with no sign of which one is right; they are kept".into(),
-        ),
-        row(
             "Days held back",
             count(quality.held.len()),
             "as their prices cannot be right; they are left out everywhere".into(),
         ),
-        row(
-            "Days without a price",
-            Cell::Count(u64::from(quality.missing_days)),
-            "on which NSE was open, usually as nobody traded this share".into(),
-        ),
     ];
+    let compared = Cell::Count(u64::from(quality.compared_days));
+    match report.market() {
+        Market::UnitedStates => rows.push(row(
+            "Days compared",
+            compared,
+            "as there is no second open source; the prices are not used for ratings".into(),
+        )),
+        Market::India => {
+            rows.push(row(
+                "Days compared",
+                compared,
+                match quality.compared_days {
+                    0 => "as the share has no prices on a second exchange".into(),
+                    _ => "that also have a price on BSE".into(),
+                },
+            ));
+            if quality.compared_days > 0 {
+                rows.push(row(
+                    "Days far apart",
+                    count(quality.disputed.len()),
+                    "from the price on BSE, with no sign of which one is right; they are kept"
+                        .into(),
+                ));
+            }
+            rows.push(row(
+                "Days without a price",
+                Cell::Count(u64::from(quality.missing_days)),
+                "on which the exchange was open, usually as nobody traded this share".into(),
+            ));
+        }
+    }
     if let Some(day) = jump {
         rows.push(row(
             "Sudden jump",
             Cell::Day(day),
-            "that trading cannot explain, as in a demerger; earlier prices are on another scale"
-                .into(),
+            match report.market() {
+                Market::India => {
+                    "that trading cannot explain, as in a demerger; earlier prices are on another scale"
+                }
+                Market::UnitedStates => {
+                    "from one day to the next, by real news or by a split that is not listed"
+                }
+            }
+            .into(),
         ));
     }
     Some(Table {
         title: "Checks of the prices",
+        digits: report.digits(),
         note: String::new(),
         columns: vec![
             Column::left("Check"),
@@ -494,8 +628,8 @@ pub fn doubtful_days(report: &Report) -> Option<Table> {
         .iter()
         .map(|held| (held.day, "held back", held.reason.clone()));
     let disputed = report.quality.disputed.iter().map(|day| {
-        let here = Cell::Number(day.close, 2).to_text();
-        let there = Cell::Number(day.other_close, 2).to_text();
+        let here = Cell::Number(day.close, 2).to_text(Digits::Indian);
+        let there = Cell::Number(day.other_close, 2).to_text(Digits::Indian);
         (
             day.day,
             "kept",
@@ -512,6 +646,7 @@ pub fn doubtful_days(report: &Report) -> Option<Table> {
     });
     Some(Table {
         title: "Days in doubt",
+        digits: report.digits(),
         note: String::new(),
         columns: vec![
             Column::left("Day"),
@@ -523,7 +658,8 @@ pub fn doubtful_days(report: &Report) -> Option<Table> {
 }
 
 /// Every stored figure with everything needed to find it in its file.
-pub fn filed_values(figures: &[StoredFigure]) -> Option<Table> {
+pub fn filed_values(report: &Report) -> Option<Table> {
+    let figures = &report.figures;
     if figures.is_empty() {
         return None;
     }
@@ -550,6 +686,7 @@ pub fn filed_values(figures: &[StoredFigure]) -> Option<Table> {
     };
     Some(Table {
         title: "Filed values",
+        digits: report.digits(),
         note: "The exact amounts from the filings, in full units.".into(),
         columns: vec![
             Column::left("Figure"),
@@ -570,8 +707,9 @@ pub fn filed_values(figures: &[StoredFigure]) -> Option<Table> {
 }
 
 /// The files behind the figures, the latest first.
-pub fn sources(figures: &[StoredFigure]) -> Option<Table> {
-    let files: BTreeSet<_> = figures
+pub fn sources(report: &Report) -> Option<Table> {
+    let files: BTreeSet<_> = report
+        .figures
         .iter()
         .map(|stored| {
             (
@@ -595,6 +733,7 @@ pub fn sources(figures: &[StoredFigure]) -> Option<Table> {
     });
     Some(Table {
         title: "Files behind the results",
+        digits: report.digits(),
         note: String::new(),
         columns: vec![
             Column::left("Filed on"),

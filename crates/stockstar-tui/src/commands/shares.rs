@@ -1,11 +1,11 @@
-//! Finds shares on the list of NSE.
+//! Finds shares on the lists of the exchanges.
 
 use std::io::Write;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use jiff::{SignedDuration, Timestamp};
-use stockstar_core::Listing;
-use stockstar_sources::upstox::Upstox;
+use stockstar_core::{Listing, Market, SourceKind, Venue};
+use stockstar_sources::{sec, upstox::Upstox};
 use stockstar_store::{CompanySummary, Store};
 
 use super::show::find;
@@ -17,26 +17,49 @@ const OLDEST_LIST: SignedDuration = SignedDuration::from_hours(3 * 24);
 /// How many shares a search shows.
 const MOST_FOUND: usize = 30;
 
-/// Downloads the list of shares when there is none or it is old. An old list is
-/// better than none, so a failure is then only mentioned.
+const MARKETS: [(Market, &str); 2] = [
+    (Market::India, "India"),
+    (Market::UnitedStates, "the United States"),
+];
+
+/// Downloads the lists of shares that are not there or are old. An old list is
+/// better than none, so a failure is then only mentioned, and one country does
+/// not stand in the way of the other.
 pub async fn refresh(
     store: &mut Store,
     upstox: &Upstox,
     now: Timestamp,
     out: &mut impl Write,
 ) -> Result<()> {
-    let stored = store.listings_date()?;
-    if stored.is_some_and(|date| now.duration_since(date) < OLDEST_LIST) {
-        return Ok(());
+    let mut failures = Vec::new();
+    for (market, country) in MARKETS {
+        let stored = store.listings_date(market)?;
+        if stored.is_some_and(|date| now.duration_since(date) < OLDEST_LIST) {
+            continue;
+        }
+        let fetched = match market {
+            Market::India => upstox.shares().await,
+            Market::UnitedStates => upstox.us_shares().await,
+        };
+        match (fetched, stored) {
+            (Ok(shares), _) => store.save_listings(market, &shares, now)?,
+            (Err(error), None) => {
+                failures.push(format!(
+                    "cannot fetch the list of shares in {country}: {error}"
+                ));
+            }
+            (Err(error), Some(date)) => writeln!(
+                out,
+                "note: the list of shares in {country} is from {}, because {error}",
+                date.strftime("%Y-%m-%d")
+            )?,
+        }
     }
-    match (upstox.shares().await, stored) {
-        (Ok(shares), _) => store.save_listings(&shares, now)?,
-        (Err(error), None) => return Err(error).context("cannot fetch the list of shares"),
-        (Err(error), Some(date)) => writeln!(
-            out,
-            "note: the list of shares is from {}, because {error}",
-            date.strftime("%Y-%m-%d")
-        )?,
+    if failures.len() == MARKETS.len() {
+        bail!("{}", failures.join("; "));
+    }
+    for failure in failures {
+        writeln!(out, "note: {failure}")?;
     }
     Ok(())
 }
@@ -51,20 +74,21 @@ pub async fn search(
     refresh(store, upstox, now, out).await?;
     let found = store.search_listings(text, MOST_FOUND + 1)?;
     if found.is_empty() {
-        writeln!(out, "No share on NSE matches \"{text}\"")?;
-        return Ok(Outcome::Problems);
-    }
-    writeln!(out, "{:<14}{:<14}{:<16}Name", "Symbol", "ISIN", "Traded on")?;
-    for share in found.iter().take(MOST_FOUND) {
-        let market = match (share.small, share.on_bse) {
-            (true, _) => "NSE Emerge",
-            (false, true) => "NSE and BSE",
-            (false, false) => "NSE",
-        };
         writeln!(
             out,
-            "{:<14}{:<14}{market:<16}{}",
-            share.symbol, share.isin, share.name
+            "No share in India or the United States matches \"{text}\""
+        )?;
+        return Ok(Outcome::Problems);
+    }
+    writeln!(out, "{:<14}{:<14}{:<16}Name", "Symbol", "ID", "Traded on")?;
+    for share in found.iter().take(MOST_FOUND) {
+        writeln!(
+            out,
+            "{:<14}{:<14}{:<16}{}",
+            share.symbol,
+            share.id,
+            share.traded_on(),
+            share.name
         )?;
     }
     if found.len() > MOST_FOUND {
@@ -73,40 +97,59 @@ pub async fn search(
     Ok(Outcome::Good)
 }
 
-/// Finds a share by its symbol or ISIN among the stored companies and on the
-/// list.
+/// Finds a share by its symbol, ISIN or BSE number, or by `US:` and its symbol,
+/// on the lists and among the stored companies. A symbol that is used in both
+/// countries stands for the share in India.
 pub fn resolve(store: &Store, name: &str) -> Result<Listing> {
+    let listed = store.listing(name)?;
+    let is_in_india = |share: &Listing| share.id.market() == Market::India;
+    if let Some(share) = listed.as_ref().filter(|share| is_in_india(share)) {
+        return Ok(share.clone());
+    }
     if !store.find_companies(name)?.is_empty() {
         return listing_of(store, &find(store, name)?);
     }
-    match store.listing(name)? {
-        Some(share) => Ok(share),
-        None => {
-            let similar = store.search_listings(name, 5)?;
-            let similar: Vec<_> = similar
-                .iter()
-                .map(|s| format!("{} ({})", s.symbol, s.name))
-                .collect();
-            if similar.is_empty() {
-                bail!("no share on NSE has the symbol or ISIN {name}; try `stockstar search`");
-            }
-            bail!(
-                "no share on NSE has the symbol {name}; did you mean {}?",
-                similar.join(", ")
-            )
-        }
+    if let Some(share) = listed {
+        return Ok(share);
     }
+    let similar = store.search_listings(name, 5)?;
+    let similar: Vec<_> = similar
+        .iter()
+        .map(|s| match s.id.market() {
+            Market::India => format!("{} ({})", s.symbol, s.name),
+            Market::UnitedStates => format!("{} ({})", s.id, s.name),
+        })
+        .collect();
+    if similar.is_empty() {
+        bail!("no share has the symbol or ISIN {name}; try `stockstar search`");
+    }
+    bail!(
+        "no share has the symbol {name}; did you mean {}?",
+        similar.join(", ")
+    )
 }
 
 /// The entry of a stored company, which may have left the list.
 pub fn listing_of(store: &Store, company: &CompanySummary) -> Result<Listing> {
-    let isin = &company.isin;
-    let listed = store.listing(isin.as_str())?;
-    Ok(listed.unwrap_or_else(|| Listing {
-        isin: isin.clone(),
-        symbol: company.symbol.clone().unwrap_or_else(|| isin.to_string()),
+    let id = &company.share;
+    if let Some(listed) = store.listing(id.as_str())? {
+        return Ok(listed);
+    }
+    let symbol = company.symbol.clone();
+    let symbol = symbol.unwrap_or_else(|| id.us_symbol().unwrap_or(id.as_str()).to_owned());
+    let source = store.price_history(id)?.and_then(|history| history.source);
+    let venue = match (id.market(), source) {
+        (Market::UnitedStates, _) => Venue::Nasdaq,
+        (Market::India, Some(SourceKind::UpstoxBse)) => Venue::Bse,
+        (Market::India, _) => Venue::NseAndBse,
+    };
+    Ok(Listing {
+        id: id.clone(),
+        cik: id.us_symbol().and_then(sec::cik_of),
+        symbol,
         name: company.name.clone(),
+        venue,
         small: false,
-        on_bse: true,
-    }))
+        bse_code: None,
+    })
 }

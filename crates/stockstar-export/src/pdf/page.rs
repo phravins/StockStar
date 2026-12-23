@@ -208,7 +208,7 @@ impl Layout {
         let cells = row.cells.iter().zip(&table.columns).zip(&self.columns);
         cells
             .map(|((cell, column), (left, right))| {
-                let text = cell.to_text();
+                let text = cell.to_text(table.digits);
                 if column.wraps {
                     fonts.wrap(&text, self.size, weight_of(row), right - left)
                 } else {
@@ -245,10 +245,13 @@ fn natural_widths(fonts: &Fonts, table: &Table, size: f32) -> Vec<f32> {
             if column.wraps {
                 return title.max(150.0);
             }
-            let cells = table
-                .rows
-                .iter()
-                .map(|row| fonts.width(&row.cells[index].to_text(), size, weight_of(row)));
+            let cells = table.rows.iter().map(|row| {
+                fonts.width(
+                    &row.cells[index].to_text(table.digits),
+                    size,
+                    weight_of(row),
+                )
+            });
             cells.fold(title, f32::max)
         })
         .collect()

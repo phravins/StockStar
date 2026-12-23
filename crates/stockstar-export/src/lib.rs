@@ -12,9 +12,15 @@ mod tests;
 mod workbook;
 
 pub use csv_files::csv_files;
+use std::collections::BTreeMap;
+
 use jiff::civil::Date;
 pub use pdf::pdf;
-use stockstar_core::{Basis, DailyBar, Disputed, HeldBar, Isin, StoredFigure, rating::Assessment};
+use rust_decimal::Decimal;
+use stockstar_core::{
+    Basis, Currency, DailyBar, Digits, Disputed, HeldBar, Market, NewerFiling, ShareId,
+    StoredFigure, rating::Assessment,
+};
 use thiserror::Error;
 pub use workbook::workbook;
 
@@ -23,16 +29,59 @@ pub use workbook::workbook;
 pub struct Report {
     pub name: String,
     pub symbol: String,
-    pub isin: Isin,
+    pub share: ShareId,
+    /// The exchanges, for example "NSE and BSE".
+    pub traded_on: String,
     /// The day on which the files are made.
     pub made: Date,
     /// The basis of all figures, if there are any.
     pub basis: Option<Basis>,
     pub figures: Vec<StoredFigure>,
+    /// Results that are filed but not among the figures.
+    pub newer: Option<NewerFiling>,
     /// Oldest first.
     pub prices: Vec<DailyBar>,
+    /// The closes on BSE of a share whose prices are those of NSE.
+    pub bse_closes: BTreeMap<Date, Decimal>,
     pub quality: PriceQuality,
     pub assessment: Option<Assessment>,
+}
+
+impl Report {
+    fn market(&self) -> Market {
+        self.share.market()
+    }
+
+    fn digits(&self) -> Digits {
+        self.market().digits()
+    }
+
+    /// Where the share is traded and what identifies it there.
+    fn listed(&self) -> String {
+        match self.share.isin() {
+            Some(isin) => format!("{} on {}, ISIN {isin}", self.symbol, self.traded_on),
+            None => format!("{} on {}, United States", self.symbol, self.traded_on),
+        }
+    }
+
+    fn sources(&self) -> &'static str {
+        match self.market() {
+            Market::India => {
+                "Prices of NSE and BSE: Upstox, for private use only. Results: the company's filings."
+            }
+            Market::UnitedStates => {
+                "Prices: post-no-preference/stocks on DoltHub, CC BY-SA 4.0. Results: filings with the SEC."
+            }
+        }
+    }
+}
+
+/// The sign or code that stands before an amount.
+fn sign(currency: Currency) -> String {
+    match currency.as_str() {
+        "INR" => "₹".to_owned(),
+        code => code.to_owned(),
+    }
 }
 
 /// How complete the prices are, and what was found when they were checked.
@@ -57,4 +106,3 @@ pub enum ExportError {
 }
 
 const NOT_ADVICE: &str = "Stars come from fixed rules and are not investment advice.";
-const PRIVATE_USE: &str = "Prices: Upstox, for private use only. Results: filings on NSE.";

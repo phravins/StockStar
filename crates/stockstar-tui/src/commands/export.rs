@@ -5,15 +5,15 @@ use std::io::Write;
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use jiff::{Timestamp, civil::Date};
-use stockstar_core::to_india_time;
+use stockstar_core::{Market, to_india_time};
 use stockstar_export::{PriceQuality, Report, csv_files, pdf, workbook};
-use stockstar_sources::upstox::Upstox;
 use stockstar_store::{CompanySummary, Store};
 
 use super::{
     import::downloads,
-    prices,
+    prices::{self, Sources},
     rate::rate,
+    shares::listing_of,
     show::{figures_in_force, find, write_heading},
 };
 use crate::{ExportArgs, Outcome};
@@ -28,14 +28,14 @@ pub enum FileKind {
 
 pub async fn run(
     store: &mut Store,
-    upstox: Option<Upstox>,
+    sources: Option<Sources>,
     args: ExportArgs,
     now: Timestamp,
     out: &mut impl Write,
 ) -> Result<Outcome> {
-    if let Some(upstox) = upstox {
+    if let Some(sources) = sources {
         let names = std::slice::from_ref(&args.company);
-        let fetched = prices::fetch(store, upstox, names, false, None, now, out).await;
+        let fetched = prices::fetch(store, sources, names, false, None, now, out).await;
         // Older data is still worth writing, and the files say how old it is.
         if let Err(error) = fetched {
             if store.find_companies(&args.company)?.is_empty() {
@@ -50,7 +50,12 @@ pub async fn run(
     std::fs::create_dir_all(&folder)
         .with_context(|| format!("cannot create {}", folder.display()))?;
 
-    let start = format!("{}-{}", file_name(&report.symbol), report.made);
+    // The two countries use some symbols for different companies.
+    let country = match company.share.market() {
+        Market::India => "",
+        Market::UnitedStates => "US-",
+    };
+    let start = format!("{country}{}-{}", file_name(&report.symbol), report.made);
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let wanted = |kind| args.format.is_empty() || args.format.contains(&kind);
     if wanted(FileKind::Pdf) {
@@ -96,10 +101,11 @@ fn gather(
     args: &ExportArgs,
     now: Timestamp,
 ) -> Result<Report> {
-    let isin = &company.isin;
+    let share = &company.share;
+    let listing = listing_of(store, company)?;
     let (basis, figures) = figures_in_force(store, company, args.basis, None)?.unzip();
     let assessment = rate(store, company, args.basis, now)?.map(|(_, assessment)| assessment);
-    let quality = store.price_history(isin)?.map(|history| PriceQuality {
+    let quality = store.price_history(share)?.map(|history| PriceQuality {
         asked: Some((history.asked_from, history.asked_to)),
         compared_days: history.compared_days,
         missing_days: history.missing_days,
@@ -108,12 +114,15 @@ fn gather(
     });
     Ok(Report {
         name: company.name.clone(),
-        symbol: company.symbol.clone().unwrap_or_else(|| isin.to_string()),
-        isin: isin.clone(),
+        symbol: listing.symbol.clone(),
+        share: share.clone(),
+        traded_on: listing.traded_on().to_owned(),
         made: to_india_time(now).date(),
         basis,
         figures: figures.unwrap_or_default(),
-        prices: store.prices_since(isin, Date::MIN)?,
+        newer: company.newer.clone(),
+        prices: store.prices_since(share, Date::MIN)?,
+        bse_closes: store.other_closes(share)?,
         quality: quality.unwrap_or_default(),
         assessment,
     })

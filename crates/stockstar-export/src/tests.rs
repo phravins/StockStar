@@ -10,7 +10,7 @@ use stockstar_core::{
     rating::{Evidence, assess},
 };
 
-use super::*;
+use super::{tables::Statement, *};
 
 fn number(raw: &str) -> Decimal {
     raw.parse().unwrap()
@@ -93,10 +93,12 @@ fn report(name: &str, scale: Decimal) -> Report {
     Report {
         name: name.into(),
         symbol: "M&M-EXAMPLE".into(),
-        isin: "INE002A01018".parse().unwrap(),
+        share: "INE002A01018".parse().unwrap(),
+        traded_on: "NSE and BSE".into(),
         made: last.tomorrow().unwrap(),
         basis: Some(Basis::Consolidated),
         figures,
+        newer: None,
         quality: PriceQuality {
             asked: Some((prices[0].day, last)),
             compared_days: 2_400,
@@ -108,8 +110,31 @@ fn report(name: &str, scale: Decimal) -> Report {
                 other_close: number("120.5"),
             }],
         },
+        // The first days are not on BSE.
+        bse_closes: prices[40..]
+            .iter()
+            .map(|bar| (bar.day, bar.close + number("0.35")))
+            .collect(),
         prices,
         assessment: Some(assessment),
+    }
+}
+
+/// A company from Taiwan that is listed in the United States.
+fn foreign(scale: Decimal) -> Report {
+    let mut report = report("Example Semiconductor Limited", scale);
+    for stored in &mut report.figures {
+        stored.figure.currency = "TWD".parse().unwrap();
+        stored.standard = AccountingStandard::Ifrs;
+        stored.file_name = "0001046179-26-000123".into();
+    }
+    Report {
+        symbol: "EXMPL".into(),
+        share: "US:EXMPL".parse().unwrap(),
+        traded_on: "NYSE".into(),
+        bse_closes: BTreeMap::new(),
+        assessment: None,
+        ..report
     }
 }
 
@@ -117,7 +142,9 @@ fn empty() -> Report {
     Report {
         basis: None,
         figures: Vec::new(),
+        newer: None,
         prices: Vec::new(),
+        bse_closes: BTreeMap::new(),
         quality: PriceQuality::default(),
         assessment: None,
         ..report("Example Limited", Decimal::ONE)
@@ -138,6 +165,8 @@ fn nothing_on_a_page_overlaps_or_leaves_the_margins() {
         report(&"W".repeat(300), number("0.01")),
         few_days,
         empty(),
+        foreign(Decimal::ONE),
+        foreign(huge),
     ];
     for report in &reports {
         pdf::check_layout(report);
@@ -178,6 +207,9 @@ fn the_workbook_holds_the_same_numbers() {
             assert_eq!(*cell, Data::Float(price.to_f64().unwrap()));
         }
         assert_eq!(row[6], Data::Float(bar.volume as f64));
+        let on_bse = report.bse_closes.get(&bar.day);
+        let on_bse = on_bse.map_or(Data::Empty, |close| Data::Float(close.to_f64().unwrap()));
+        assert_eq!(row[7], on_bse);
     }
 
     let sheet = book.worksheet_range("Filed values").unwrap();
@@ -207,6 +239,8 @@ fn csv_files_hold_the_exact_values() {
         assert_eq!(row[0], bar.day.to_string());
         assert_eq!(number(&row[4]), bar.close);
         assert_eq!(row[6], bar.volume.to_string());
+        let on_bse = report.bse_closes.get(&bar.day);
+        assert_eq!(row[7].parse().ok(), on_bse.copied());
     }
     for (row, stored) in rows(1).iter().zip(&report.figures) {
         assert_eq!(number(&row[3]), stored.figure.value);
@@ -220,4 +254,25 @@ fn a_company_without_data_still_gives_a_workbook() {
     let bytes = workbook(&empty()).unwrap();
     let book = Xlsx::new(Cursor::new(bytes)).unwrap();
     assert_eq!(book.sheet_names(), ["Summary"]);
+}
+
+#[test]
+fn amounts_carry_the_currency_of_the_company() {
+    let report = foreign(Decimal::ONE);
+    let years = tables::statement(&report, Statement::Years, 1).unwrap();
+    assert_eq!(years.columns[0].title, "TWD million");
+    let labels: Vec<_> = years.rows.iter().map(|row| row.cells[0].clone()).collect();
+    assert!(labels.contains(&table::Cell::text("Diluted EPS (TWD)")));
+    let prices = tables::daily_prices(&report, 1).unwrap();
+    assert!(prices.note.starts_with("In USD, "), "{}", prices.note);
+    assert_eq!(prices.columns.len(), 7);
+    let numbers = tables::key_numbers(&report);
+    let of = |label: &str| numbers.iter().find(|number| number.label == label).unwrap();
+    assert_eq!(of("Last close").sign.as_deref(), Some("USD"));
+    let revenue = of("Revenue");
+    assert_eq!(revenue.sign.as_deref(), Some("TWD"));
+    // 7 * 2026 * 100000.37, in millions.
+    assert_eq!(revenue.value.to_text(report.digits()), "1,418");
+    assert_eq!(revenue.note, "million, year to 31 Mar 2026");
+    assert!(report.listed().ends_with("NYSE, United States"));
 }

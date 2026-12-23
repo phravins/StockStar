@@ -3,7 +3,7 @@ use rust_decimal::Decimal;
 
 use crate::SourceKind;
 
-/// One trading day of a share, in rupees per share.
+/// One trading day of a share, in the currency of its market.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DailyBar {
     pub day: Date,

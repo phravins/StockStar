@@ -55,6 +55,9 @@ metrics! {
     FinanceCosts, "finance_costs", "Finance costs", Flow;
     Depreciation, "depreciation", "Depreciation and amortisation", Flow;
     TotalExpenses, "total_expenses", "Total expenses", Flow;
+    /// Revenue less the cost of what was sold. Results in India leave it out.
+    GrossProfit, "gross_profit", "Gross profit", Flow;
+    OperatingProfit, "operating_profit", "Operating profit", Flow;
     ProfitBeforeTax, "profit_before_tax", "Profit before tax", Flow;
     TaxExpense, "tax_expense", "Tax expense", Flow;
     /// Includes the share that belongs to minority holders.
