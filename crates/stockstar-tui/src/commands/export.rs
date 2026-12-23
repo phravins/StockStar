@@ -64,7 +64,8 @@ pub async fn run(
         files.extend(parts.map(|(part, bytes)| (format!("{start}-{part}.csv"), bytes)));
     }
 
-    write_heading(&company, out)?;
+    // All files first, so that none is missing when nobody reads the output.
+    let mut written = Vec::new();
     for (name, bytes) in files {
         let path = folder.join(name);
         std::fs::write(&path, bytes).with_context(|| {
@@ -73,6 +74,10 @@ pub async fn run(
                 path.display()
             )
         })?;
+        written.push(path);
+    }
+    write_heading(&company, out)?;
+    for path in written {
         writeln!(out, "  {}", path.display())?;
     }
     if report.figures.is_empty() {
