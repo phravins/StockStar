@@ -59,11 +59,13 @@ pub(super) async fn run(
         let count = alike.take_while(|job| job.ranges == ranges).count();
         let group: Vec<Job> = waiting.drain(..count).collect();
         let ids: Vec<ShareId> = group.iter().map(|job| job.share.id.clone()).collect();
+        let stored = group.iter().map(|job| &job.stored);
+        let stored = ids.iter().cloned().zip(stored.cloned()).collect();
         let mut pages: BTreeMap<ShareId, Vec<Vec<PriceFetch>>> = BTreeMap::new();
         let mut trouble = None;
         let mut gap = None;
         for (first, last) in &ranges {
-            match dolthub.daily_prices(&ids, *first, *last).await {
+            match dolthub.daily_prices(&ids, *first, *last, &stored).await {
                 Ok(found) => {
                     for (share, found) in found.pages {
                         pages.entry(share).or_default().push(found);

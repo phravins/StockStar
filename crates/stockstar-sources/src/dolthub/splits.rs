@@ -54,6 +54,44 @@ pub(super) fn apply(bars: &mut [DailyBar], splits: &[Split]) {
     }
 }
 
+/// More splits than any share has in the years that are fetched.
+const MOST_LATER_SPLITS: usize = 8;
+
+/// Brings prices from before the `stored` ones to their scale, which is the
+/// one after all later splits. Which of those count shows on the days that are
+/// in both. If no choice of them fits, the bars stay as they are.
+pub(super) fn to_scale_of(stored: &[DailyBar], bars: &mut [DailyBar], splits: &[Split]) {
+    let Some(last) = bars.last().map(|bar| bar.day) else {
+        return;
+    };
+    let known: Vec<(&DailyBar, &DailyBar)> = bars
+        .iter()
+        .filter_map(|bar| Some((bar, stored.iter().find(|stored| stored.day == bar.day)?)))
+        .collect();
+    let later = splits.iter().filter(|split| split.day > last);
+    let later: Vec<Decimal> = later
+        .map(|split| split.factor)
+        .take(MOST_LATER_SPLITS)
+        .collect();
+    let choices = (0..1_usize << later.len()).filter_map(|choice| {
+        let chosen = later.iter().enumerate();
+        let mut chosen = chosen.filter(|(place, _)| choice >> place & 1 == 1);
+        chosen.try_fold(Decimal::ONE, |all, (_, factor)| all.checked_mul(*factor))
+    });
+    let fits = |factor: &Decimal| {
+        known.iter().all(|(bar, stored)| {
+            let mut bar = (*bar).clone();
+            scale(&mut bar, *factor);
+            round(&mut bar);
+            bar.same_prices(stored)
+        })
+    };
+    let factor = choices.into_iter().find(fits);
+    if let Some(factor) = factor.filter(|factor| !known.is_empty() && *factor != Decimal::ONE) {
+        bars.iter_mut().for_each(|bar| scale(bar, factor));
+    }
+}
+
 fn scale(bar: &mut DailyBar, factor: Decimal) {
     for price in [&mut bar.open, &mut bar.high, &mut bar.low, &mut bar.close] {
         *price = price.checked_div(factor).unwrap_or(*price);
@@ -148,6 +186,34 @@ mod tests {
             adjusted(&["105", "105", "105", "100"], &twice),
             ["100", "100", "100", "100"]
         );
+    }
+
+    #[test]
+    fn older_prices_come_to_the_scale_of_the_stored_ones() {
+        // Listed twice, and a third one that never happened.
+        let split = |day: &str, factor: i64| Split {
+            day: day.parse().unwrap(),
+            factor: factor.into(),
+        };
+        let splits = [
+            split("2023-01-02", 4),
+            split("2023-01-10", 4),
+            split("2024-01-02", 10),
+            split("2024-05-02", 3),
+        ];
+        let known = |closes: &[&str]| bars(closes).split_off(2);
+        let closes = |stored: &[DailyBar]| -> Vec<String> {
+            let mut bars = bars(&["396", "400", "404", "408.1"]);
+            to_scale_of(stored, &mut bars, &splits);
+            bars.iter_mut().for_each(round);
+            bars.iter().map(|bar| bar.close.to_string()).collect()
+        };
+        let stored = known(&["0", "0", "10.1", "10.2025"]);
+        assert_eq!(closes(&stored), ["9.9", "10", "10.1", "10.2025"]);
+        // Nothing explains these, and there are none in the last case.
+        let odd = known(&["0", "0", "10.1", "11"]);
+        assert_eq!(closes(&odd), ["396", "400", "404", "408.1"]);
+        assert_eq!(closes(&[]), ["396", "400", "404", "408.1"]);
     }
 
     #[test]

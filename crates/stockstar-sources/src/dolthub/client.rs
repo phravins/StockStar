@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU32,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use jiff::{
@@ -36,7 +36,9 @@ const DAYS_PER_REQUEST: usize = 95;
 /// How often the same days are asked for when the server gives up on them.
 const TRIES: u32 = 5;
 /// Questions for so few days are not cut any further.
-const FEW_DAYS: usize = 25;
+const FEW_DAYS: usize = 5;
+/// After this time no more questions are asked, and what came is used.
+const PATIENCE: Duration = Duration::from_secs(600);
 /// Questions that are asked side by side. The service is free, so few of them.
 const AT_ONCE: usize = 5;
 
@@ -83,6 +85,7 @@ impl From<HttpError> for DoltHubError {
 pub struct DoltHub {
     http: Arc<Http>,
     base: Url,
+    patience: Duration,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +124,17 @@ struct Block {
     first: Date,
     last: Date,
     days: Vec<Date>,
+    /// Earlier days on which an answer that was cut off had no price for some
+    /// share, with the shares that had one. There was a holiday, or a share
+    /// was not traded, which is made sure by asking again.
+    doubtful: BTreeMap<Date, BTreeSet<String>>,
+}
+
+/// The rows of an answer, in their order.
+enum Rows<T> {
+    All(Vec<T>),
+    /// The server gave up after these.
+    Some(Vec<T>),
 }
 
 /// The prices of all shares in one block.
@@ -159,18 +173,31 @@ impl DoltHub {
         let base = Url::parse(base).and_then(|base| base.join(DATABASE));
         let base = base.map_err(|e| DoltHubError::Network(e.to_string()))?;
         let http = Arc::new(Http::new(&base, pace)?);
-        Ok(Self { http, base })
+        Ok(Self {
+            http,
+            base,
+            patience: PATIENCE,
+        })
+    }
+
+    /// Asks no more questions about prices after this time.
+    #[must_use]
+    pub fn with_patience(self, patience: Duration) -> Self {
+        Self { patience, ..self }
     }
 
     /// The daily prices of up to [`MOST_SYMBOLS`] shares from the first to the
-    /// last day, oldest first, on the scale of the last day. A share without
-    /// any prices has pages without days. When the service gives up on some
-    /// days, the later ones are still good.
+    /// last day, oldest first. They are on the scale of the last day, or on the
+    /// one of the `stored` prices, if later splits explain the difference.
+    ///
+    /// A share without any prices has pages without days. When the service
+    /// gives up on some days, the later ones are still good.
     pub async fn daily_prices(
         &self,
         shares: &[ShareId],
         first: Date,
         last: Date,
+        stored: &BTreeMap<ShareId, Vec<DailyBar>>,
     ) -> Result<Found, DoltHubError> {
         // Only letters, digits and dots, so they can stand in a question.
         let symbols: BTreeMap<&str, &ShareId> = shares
@@ -207,7 +234,8 @@ impl DoltHub {
         }
         for (share, pages) in &mut found.pages {
             let own = share.us_symbol().and_then(|symbol| splits.get(symbol));
-            adjust(pages, own.map_or(&[], Vec::as_slice));
+            let stored = stored.get(share).map_or(&[][..], Vec::as_slice);
+            adjust(pages, own.map_or(&[], Vec::as_slice), stored);
         }
         Ok(found)
     }
@@ -227,11 +255,16 @@ impl DoltHub {
         let mut running = JoinSet::new();
         let mut done: BTreeMap<Date, Page> = BTreeMap::new();
         let mut gap: Option<Gap> = None;
+        let start = Instant::now();
         loop {
             while running.len() < AT_ONCE
                 && let Some((block, tries)) = waiting.pop()
             {
                 if gap.as_ref().is_some_and(|(day, _)| block.last < *day) {
+                    continue;
+                }
+                if start.elapsed() >= self.patience {
+                    widen(&mut gap, block.last, DoltHubError::TooSlow);
                     continue;
                 }
                 let (client, names) = (self.clone(), Arc::clone(names));
@@ -246,17 +279,14 @@ impl DoltHub {
             let (block, tries, page) =
                 finished.map_err(|e| DoltHubError::Network(e.to_string()))?;
             match page {
-                Ok(page) => {
+                Ok((page, rest)) => {
                     done.insert(block.first, page);
+                    waiting.extend(rest.map(|rest| (rest, TRIES)));
                 }
                 Err(DoltHubError::TooSlow) if tries > 1 => {
                     waiting.extend(parts(block).into_iter().map(|part| (part, tries - 1)));
                 }
-                Err(error) if error.may_pass() => {
-                    if gap.as_ref().is_none_or(|(day, _)| *day < block.last) {
-                        gap = Some((block.last, error));
-                    }
-                }
+                Err(error) if error.may_pass() => widen(&mut gap, block.last, error),
                 Err(error) => return Err(error),
             }
         }
@@ -266,14 +296,46 @@ impl DoltHub {
         Ok((done.into_values().collect(), gap))
     }
 
-    async fn page(&self, names: &str, block: &Block) -> Result<Page, DoltHubError> {
-        let days: Vec<String> = block.days.iter().map(|day| format!("'{day}'")).collect();
+    /// Asks for one block. Gives its prices, and what is left of the block if
+    /// the server gave up before the end.
+    async fn page(
+        &self,
+        names: &str,
+        block: &Block,
+    ) -> Result<(Page, Option<Block>), DoltHubError> {
+        let days = block.doubtful.keys().chain(&block.days);
+        let days: Vec<String> = days.map(|day| format!("'{day}'")).collect();
         let question = format!(
             "SELECT date, act_symbol, open, high, low, close, volume FROM ohlcv \
              WHERE act_symbol IN ({names}) AND date IN ({})",
             days.join(",")
         );
         let (body, rows) = self.ask::<PriceRow>(&question).await?;
+        let (rows, is_whole) = match rows {
+            Rows::All(rows) => (rows, true),
+            Rows::Some(rows) => (rows, false),
+        };
+        let mut dated = Vec::new();
+        for row in rows {
+            let day = parse_date(&row.date).ok_or_else(|| bad("a price has no day"))?;
+            if let Some(known) = block.doubtful.get(&day) {
+                if known.contains(&row.act_symbol) {
+                    continue;
+                }
+                return Err(bad("it has prices that an earlier answer left out"));
+            }
+            if !block.days.contains(&day) {
+                return Err(bad("it has a day that was not asked for"));
+            }
+            dated.push((day, row));
+        }
+        let (block, rest) = if is_whole {
+            (block.clone(), None)
+        } else {
+            let (done, rest) = finished_days(block, &dated).ok_or(DoltHubError::TooSlow)?;
+            dated.retain(|(day, _)| *day <= done.last);
+            (done, Some(rest))
+        };
         let sha256 = sha256_hex(&body);
         let fetched_at = Timestamp::now();
         let empty = |_| PriceFetch {
@@ -288,9 +350,7 @@ impl DoltHub {
         };
         let names = names.split(',').map(|name| name.trim_matches('\''));
         let mut page: Page = names.map(|name| (name.to_owned(), empty(name))).collect();
-        for row in rows {
-            let day = parse_date(&row.date).filter(|day| block.days.contains(day));
-            let day = day.ok_or_else(|| bad("it has a day that was not asked for"))?;
+        for (day, row) in dated {
             let fetch = page.get_mut(&row.act_symbol);
             let fetch = fetch.ok_or_else(|| bad("it has a share that was not asked for"))?;
             match row.into_bar(day)? {
@@ -302,7 +362,7 @@ impl DoltHub {
             fetch.bars.sort_by_key(|bar| bar.day);
             fetch.held.sort_by_key(|held| held.day);
         }
-        Ok(page)
+        Ok((page, rest))
     }
 
     async fn patient_splits(
@@ -324,6 +384,9 @@ impl DoltHub {
              WHERE act_symbol IN ({names})"
         );
         let (_, rows) = self.ask::<SplitRow>(&question).await?;
+        let Rows::All(rows) = rows else {
+            return Err(DoltHubError::TooSlow);
+        };
         let mut splits: BTreeMap<String, Vec<Split>> = BTreeMap::new();
         for row in rows {
             let day = parse_date(&row.ex_date).ok_or_else(|| bad("a split has no day"))?;
@@ -340,7 +403,7 @@ impl DoltHub {
     async fn ask<T: DeserializeOwned>(
         &self,
         question: &str,
-    ) -> Result<(Vec<u8>, Vec<T>), DoltHubError> {
+    ) -> Result<(Vec<u8>, Rows<T>), DoltHubError> {
         let mut url = self.base.clone();
         url.query_pairs_mut().append_pair("q", question);
         let (status, body) = self.http.get(url, MAX_RESPONSE_BYTES).await?;
@@ -349,18 +412,15 @@ impl DoltHub {
         }
         let place = |e: serde_json::Error| DoltHubError::BadResponse(json_place(&e));
         let answer: Answer = serde_json::from_slice(&body).map_err(place)?;
-        match answer.query_execution_status.as_str() {
-            "Success" => {}
-            // Some of the rows may be there, but not all of them.
-            _ if answer.query_execution_message.contains("deadline") => {
-                return Err(DoltHubError::TooSlow);
-            }
+        let is_whole = match answer.query_execution_status.as_str() {
+            "Success" => true,
+            _ if answer.query_execution_message.contains("deadline") => false,
             _ => {
                 let mut message = clean_text(&answer.query_execution_message);
                 message.truncate(message.floor_char_boundary(200));
                 return Err(DoltHubError::BadResponse(message));
             }
-        }
+        };
         let rows: Vec<T> = match answer.rows {
             Some(rows) => serde_json::from_str(rows.get()).map_err(place)?,
             None => Vec::new(),
@@ -368,8 +428,55 @@ impl DoltHub {
         if rows.len() >= MOST_ROWS {
             return Err(bad("it has so many rows that some can be missing"));
         }
+        let rows = if is_whole {
+            Rows::All(rows)
+        } else {
+            Rows::Some(rows)
+        };
         Ok((body, rows))
     }
+}
+
+/// Notes that the days up to this one are missing.
+fn widen(gap: &mut Option<Gap>, last: Date, error: DoltHubError) {
+    if gap.as_ref().is_none_or(|(day, _)| *day < last) {
+        *gap = Some((last, error));
+    }
+}
+
+/// Cuts a block where an answer was cut off. The rows come in the order of
+/// their days, so all days before the last one are finished. Gives `None` when
+/// not even one is.
+fn finished_days(block: &Block, rows: &[(Date, PriceRow)]) -> Option<(Block, Block)> {
+    let (last, _) = rows.last()?;
+    if !rows.is_sorted_by_key(|(day, _)| *day) || *last == block.days[0] {
+        return None;
+    }
+    let (done, rest): (Vec<Date>, Vec<Date>) = block.days.iter().partition(|day| *day < last);
+    // A share that had prices before must have one, unless there was no trading.
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut doubtful = BTreeMap::new();
+    for day in &done {
+        let here = rows.iter().filter(|(other, _)| other == day);
+        let here: BTreeSet<&str> = here.map(|(_, row)| row.act_symbol.as_str()).collect();
+        if here.is_empty() || !seen.is_subset(&here) {
+            doubtful.insert(*day, here.iter().map(|&name| name.to_owned()).collect());
+        }
+        seen.extend(here);
+    }
+    let rest = Block {
+        first: *last,
+        last: block.last,
+        days: rest,
+        doubtful,
+    };
+    let done = Block {
+        first: block.first,
+        last: last.yesterday().ok()?,
+        days: done,
+        doubtful: BTreeMap::new(),
+    };
+    Some((done, rest))
 }
 
 impl PriceRow {
@@ -410,9 +517,10 @@ fn bad(reason: &str) -> DoltHubError {
 }
 
 /// Splits count for all pages together.
-fn adjust(pages: &mut [PriceFetch], own: &[Split]) {
+fn adjust(pages: &mut [PriceFetch], own: &[Split], stored: &[DailyBar]) {
     let mut bars: Vec<DailyBar> = pages.iter().flat_map(|page| page.bars.clone()).collect();
     splits::apply(&mut bars, own);
+    splits::to_scale_of(stored, &mut bars, own);
     bars.iter_mut().for_each(splits::round);
     let mut bars = bars.into_iter();
     for page in pages {
@@ -436,6 +544,7 @@ fn blocks(first: Date, last: Date) -> Vec<Block> {
             first: days[0],
             last: days[days.len() - 1],
             days: days.to_vec(),
+            doubtful: BTreeMap::new(),
         })
         .collect();
     // Together they cover the whole range, weekends included.
@@ -461,6 +570,7 @@ fn parts(mut block: Block) -> Vec<Block> {
         first: days[0],
         last: block.last,
         days,
+        doubtful: BTreeMap::new(),
     };
     block.last = newer.first.yesterday().unwrap_or(newer.first);
     vec![block, newer]
@@ -491,8 +601,11 @@ mod tests {
         assert_eq!((halves[0].first, halves[1].last), (first, blocks[0].last));
         let days: Vec<&[Date]> = halves.iter().map(|part| part.days.as_slice()).collect();
         assert_eq!(days.concat(), blocks[0].days);
-        assert_eq!(parts(halves[0].clone()).len(), 2);
-        let few = parts(halves[0].clone()).remove(0);
+        // A few days are not cut any further.
+        let mut few = halves[0].clone();
+        few.days.truncate(FEW_DAYS + 1);
+        assert_eq!(parts(few.clone()).len(), 2);
+        few.days.truncate(FEW_DAYS);
         assert_eq!(parts(few.clone()), [few]);
         assert!(super::blocks(first, first).is_empty());
     }
