@@ -18,7 +18,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use commands::{export::FileKind, prices::Sources};
 use jiff::{Timestamp, civil::Date};
 use stockstar_core::{Basis, Isin, parse_date};
@@ -38,8 +38,9 @@ struct Cli {
     #[arg(long, global = true, env = "STOCKSTAR_DB", value_name = "FILE")]
     db: Option<PathBuf>,
 
+    /// Without one there is the help.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -173,8 +174,13 @@ enum Outcome {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        // It cannot be shown when nobody reads it, which is no problem.
+        let _ = Cli::command().print_help();
+        return ExitCode::SUCCESS;
+    };
     let mut out = io::stdout().lock();
-    let result = run(cli, &mut out).and_then(|outcome| {
+    let result = run(command, cli.db, &mut out).and_then(|outcome| {
         out.flush()?;
         Ok(outcome)
     });
@@ -195,9 +201,8 @@ fn is_broken_pipe(error: &anyhow::Error) -> bool {
     io_error.is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
 }
 
-fn run(cli: Cli, out: &mut impl Write) -> Result<Outcome> {
-    let db = cli.db;
-    match cli.command {
+fn run(command: Command, db: Option<PathBuf>, out: &mut impl Write) -> Result<Outcome> {
+    match command {
         Command::Import(args) => commands::import::run(&mut open_store(db)?, args, out),
         Command::Inspect {
             file, raw: true, ..

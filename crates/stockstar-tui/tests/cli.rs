@@ -224,7 +224,7 @@ fn the_help_starts_with_the_logo() {
     assert!(ok, "{help}");
     // Without a command there is the same help.
     let (ok, alone) = desk.run(&[], None);
-    assert!(!ok);
+    assert!(ok, "{alone}");
     assert_eq!(alone, help);
     assert!(help.starts_with("  ▄█▀▀▀"), "{help}");
     assert!(help.contains("\nStock⭐ "), "{help}");
