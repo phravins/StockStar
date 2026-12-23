@@ -318,8 +318,9 @@ fn insert(
 ) -> Result<i64, StoreError> {
     tx.execute(
         "INSERT INTO filing (source_file_id, share, isin_origin, basis, standard, audited,
-             period_start, period_end, filed_date, filed_time, filed_origin, version, accession)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             period_start, period_end, filed_date, filed_time, filed_origin, version, accession,
+             form)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             source_file_id,
             filing.share.as_str(),
@@ -337,6 +338,7 @@ fn insert(
             filing.filed.origin.code(),
             version,
             filing.accession,
+            filing.form,
         ],
     )?;
     let filing_id = tx.last_insert_rowid();

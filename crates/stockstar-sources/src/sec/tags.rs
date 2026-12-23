@@ -2,10 +2,22 @@
 
 use stockstar_core::{AccountingStandard, EntityKind, Metric};
 
+use super::debt;
+
 /// The name of a set of tags in the data of the SEC.
 pub(super) const TAXONOMIES: [(&str, AccountingStandard); 2] = [
     ("us-gaap", AccountingStandard::UsGaap),
     ("ifrs-full", AccountingStandard::Ifrs),
+];
+
+/// The name of the set of tags for the cover page.
+pub(super) const COVER: &str = "dei";
+pub(super) const COVER_TAGS: [(Metric, &str); 2] = [
+    (
+        Metric::SharesOutstanding,
+        "EntityCommonStockSharesOutstanding",
+    ),
+    (Metric::PublicFloat, "EntityPublicFloat"),
 ];
 
 /// Tags for each figure. When a filing gives several for the same period, the
@@ -20,6 +32,8 @@ const US_GAAP: &[(Metric, &[&str])] = &[
             "RevenueFromContractWithCustomerExcludingAssessedTax",
             "RevenueFromContractWithCustomerIncludingAssessedTax",
             "SalesRevenueNet",
+            // Suppliers of power, gas and water.
+            "RegulatedAndUnregulatedOperatingRevenue",
         ],
     ),
     (
@@ -48,12 +62,33 @@ const US_GAAP: &[(Metric, &[&str])] = &[
     (Metric::NetProfit, &["ProfitLoss"]),
     (Metric::NetProfitOwners, &["NetIncomeLoss"]),
     (
+        Metric::NetProfitMinority,
+        &["NetIncomeLossAttributableToNoncontrollingInterest"],
+    ),
+    (
+        Metric::NetProfitOrdinary,
+        &[
+            "NetIncomeLossAvailableToCommonStockholdersBasic",
+            "NetIncomeLossAvailableToCommonStockholdersDiluted",
+        ],
+    ),
+    // Some companies that gave up no part of their business tag only the
+    // earnings of what they go on with. A rating compares them with the profit.
+    (
         Metric::BasicEps,
-        &["EarningsPerShareBasic", "EarningsPerShareBasicAndDiluted"],
+        &[
+            "EarningsPerShareBasic",
+            "EarningsPerShareBasicAndDiluted",
+            "IncomeLossFromContinuingOperationsPerBasicShare",
+        ],
     ),
     (
         Metric::DilutedEps,
-        &["EarningsPerShareDiluted", "EarningsPerShareBasicAndDiluted"],
+        &[
+            "EarningsPerShareDiluted",
+            "EarningsPerShareBasicAndDiluted",
+            "IncomeLossFromContinuingOperationsPerDilutedShare",
+        ],
     ),
     (Metric::TotalAssets, &["Assets"]),
     (
@@ -61,6 +96,18 @@ const US_GAAP: &[(Metric, &[&str])] = &[
         &["StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"],
     ),
     (Metric::EquityOwners, &["StockholdersEquity"]),
+    (Metric::EquityMinority, &["MinorityInterest"]),
+    // The first two are what was paid for them. The others can be a face value
+    // of next to nothing.
+    (
+        Metric::EquityPreferred,
+        &[
+            "PreferredStockIncludingAdditionalPaidInCapitalNetOfDiscount",
+            "PreferredStockIncludingAdditionalPaidInCapital",
+            "PreferredStockValueOutstanding",
+            "PreferredStockValue",
+        ],
+    ),
     (Metric::TotalLiabilities, &["Liabilities"]),
     (
         Metric::EquityAndLiabilities,
@@ -74,10 +121,20 @@ const US_GAAP: &[(Metric, &[&str])] = &[
         ],
     ),
     (Metric::BorrowingsCurrent, &["DebtCurrent"]),
+    // These are added up and do not stand for one another.
+    (Metric::Borrowings, debt::TAGS),
     (Metric::Deposits, &["Deposits"]),
     (
         Metric::CashFromOperations,
         &["NetCashProvidedByUsedInOperatingActivities"],
+    ),
+    (Metric::SharesOutstanding, &["CommonStockSharesOutstanding"]),
+    (
+        Metric::AverageShares,
+        &[
+            "WeightedAverageNumberOfDilutedSharesOutstanding",
+            "WeightedAverageNumberOfShareOutstandingBasicAndDiluted",
+        ],
     ),
 ];
 
@@ -126,6 +183,14 @@ const IFRS: &[(Metric, &[&str])] = &[
         &["ProfitLossAttributableToOwnersOfParent"],
     ),
     (
+        Metric::NetProfitMinority,
+        &["ProfitLossAttributableToNoncontrollingInterests"],
+    ),
+    (
+        Metric::NetProfitOrdinary,
+        &["ProfitLossAttributableToOrdinaryEquityHoldersOfParentEntity"],
+    ),
+    (
         Metric::BasicEps,
         &[
             "BasicEarningsLossPerShare",
@@ -145,12 +210,24 @@ const IFRS: &[(Metric, &[&str])] = &[
         Metric::EquityOwners,
         &["EquityAttributableToOwnersOfParent"],
     ),
+    (Metric::EquityMinority, &["NoncontrollingInterests"]),
     (Metric::TotalLiabilities, &["Liabilities"]),
     (Metric::EquityAndLiabilities, &["EquityAndLiabilities"]),
+    (Metric::BorrowingsNonCurrent, &["LongtermBorrowings"]),
+    (
+        Metric::BorrowingsCurrent,
+        &["CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings"],
+    ),
+    (Metric::Borrowings, &["Borrowings"]),
     (Metric::Deposits, &["DepositsFromCustomers"]),
     (
         Metric::CashFromOperations,
         &["CashFlowsFromUsedInOperatingActivities"],
+    ),
+    (Metric::SharesOutstanding, &["NumberOfSharesOutstanding"]),
+    (
+        Metric::AverageShares,
+        &["AdjustedWeightedAverageShares", "WeightedAverageShares"],
     ),
 ];
 
@@ -165,7 +242,7 @@ pub(super) fn tags(
             // For a bank, interest is what its business costs.
             let metric = match kind {
                 EntityKind::Bank => Metric::InterestExpended,
-                EntityKind::General | EntityKind::Nbfc => Metric::FinanceCosts,
+                _ => Metric::FinanceCosts,
             };
             (US_GAAP, Some((metric, US_GAAP_INTEREST)))
         }
@@ -178,6 +255,12 @@ pub(super) fn kind(industry: &str) -> EntityKind {
     match industry {
         // Commercial banks, savings banks and their holding companies.
         "6021" | "6022" | "6029" | "6035" | "6036" | "6712" => EntityKind::Bank,
+        // Lenders without deposits, and brokers.
+        "6111" | "6141" | "6153" | "6159" | "6162" | "6163" | "6172" | "6211" => EntityKind::Nbfc,
+        "6798" => EntityKind::Reit,
+        // Shells, trusts that hold coins or metals, and funds that lend, for
+        // which the SEC states no industry.
+        "6770" | "6221" | "6726" | "" => EntityKind::Fund,
         _ => EntityKind::General,
     }
 }
@@ -206,6 +289,20 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn brokers_and_trusts_are_no_ordinary_companies() {
+        for (industry, wanted) in [
+            ("3571", EntityKind::General),
+            ("6022", EntityKind::Bank),
+            ("6211", EntityKind::Nbfc),
+            ("6798", EntityKind::Reit),
+            ("6770", EntityKind::Fund),
+            ("", EntityKind::Fund),
+        ] {
+            assert_eq!(kind(industry), wanted, "{industry}");
+        }
+    }
 
     #[test]
     fn each_figure_is_listed_once() {

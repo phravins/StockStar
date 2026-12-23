@@ -130,7 +130,7 @@ pub fn figures(
         }
         writeln!(
             out,
-            "  {:<30} {:>22}  {:<11} filed {} v{}  {}",
+            "  {:<36} {:>22}  {:<11} filed {} v{}  {}",
             figure.metric.label(),
             amount(figure),
             stored.standard,

@@ -9,3 +9,4 @@ mod tree;
 
 pub use instance::{Context, Fact, Instance, Unit};
 pub use tree::XbrlError;
+pub(crate) use tree::{Node, visit_children};

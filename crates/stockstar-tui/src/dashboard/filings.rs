@@ -12,10 +12,17 @@ use stockstar_store::StoredFiling;
 
 use super::{
     company::Company,
+    mouse::{Spots, below_header},
     theme::{self, Tone, heading, panel, right},
 };
 
-pub fn draw(frame: &mut Frame, area: Rect, company: &Company, table: &mut TableState) {
+pub fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    company: &Company,
+    table: &mut TableState,
+    spots: &mut Spots,
+) {
     let needed = match company.quarters.len() {
         0 => 0,
         count => u16::try_from(count).unwrap_or(0) + 3,
@@ -35,7 +42,7 @@ pub fn draw(frame: &mut Frame, area: Rect, company: &Company, table: &mut TableS
     if needed > 0 {
         draw_needed(frame, needs, company);
     }
-    draw_list(frame, list, company, table);
+    draw_list(frame, list, company, table, spots);
     let picked = table.selected().and_then(|row| company.filings.get(row));
     draw_detail(frame, detail, company, picked);
 }
@@ -71,8 +78,15 @@ fn draw_needed(frame: &mut Frame, area: Rect, company: &Company) {
     frame.render_widget(Paragraph::new(lines).block(panel(title)), area);
 }
 
-fn draw_list(frame: &mut Frame, area: Rect, company: &Company, table: &mut TableState) {
+fn draw_list(
+    frame: &mut Frame,
+    area: Rect,
+    company: &Company,
+    table: &mut TableState,
+    spots: &mut Spots,
+) {
     let block = panel(heading(format!("Stored filings of {}", company.name())));
+    let rows_area = below_header(block.inner(area), 1);
     if company.filings.is_empty() {
         let text = match company.market() {
             Market::India => "None yet",
@@ -131,6 +145,7 @@ fn draw_list(frame: &mut Frame, area: Rect, company: &Company, table: &mut Table
     let row = table.selected().unwrap_or(0).min(company.filings.len() - 1);
     table.select(Some(row));
     frame.render_stateful_widget(list, area, table);
+    spots.add_rows(rows_area, 1, table.offset(), company.filings.len(), 0);
 }
 
 fn audited(filing: &StoredFiling) -> &'static str {

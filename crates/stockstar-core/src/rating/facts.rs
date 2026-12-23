@@ -1,9 +1,11 @@
+use std::collections::BTreeSet;
+
 use jiff::{ToSpan, civil::Date};
 use rust_decimal::Decimal;
 
 use crate::{
-    AccountingStandard, Basis, DailyBar, EntityKind, Market, Metric, Period, PeriodLength,
-    StoredFigure,
+    AccountingStandard, Basis, Currency, DailyBar, DollarRate, EntityKind, Market, Metric,
+    NewerFiling, Period, PeriodLength, StoredFigure,
 };
 
 /// Everything the rating may look at for one company.
@@ -21,12 +23,33 @@ pub struct Evidence<'a> {
     pub rescaled_on: Option<Date>,
     /// Today in India.
     pub today: Date,
+    /// Set for a share that is listed in the United States.
+    pub us: Option<UsShare<'a>>,
+}
+
+/// What else has to be known about a share in the United States.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UsShare<'a> {
+    /// The full name on the list of the exchange.
+    pub name: &'a str,
+    /// The form of the last yearly results: 10-K, or 20-F and 40-F for companies
+    /// from other countries.
+    pub yearly_form: Option<&'a str>,
+    /// Results that are filed and not among the figures.
+    pub newer: Option<&'a NewerFiling>,
+    /// What a dollar costs in the currency of the figures.
+    pub rate: Option<&'a DollarRate>,
 }
 
 /// How many years of results and prices count.
 pub const YEARS: usize = 5;
 /// Growth needs two years; one more shows whether losses are usual.
-const MIN_YEARS: usize = 3;
+pub(super) const MIN_YEARS: usize = 3;
+/// An older exchange rate is not put next to a price.
+const OLDEST_RATE_DAYS: i32 = 10;
+/// A year that a later filing states more than so many percent differently is
+/// not the same business any more.
+const SAME_BUSINESS: i64 = 2;
 /// How long before the day one year ago the market may last have been open.
 const LONGEST_CLOSURE_DAYS: i32 = 14;
 
@@ -81,6 +104,14 @@ impl<'a> Amount<'a> {
     }
 }
 
+/// Whether the filing before gave a clearly different value for the period.
+fn is_restated(stored: &StoredFigure) -> bool {
+    stored.before.is_some_and(|before| {
+        let gap = stored.figure.value.saturating_sub(before).abs();
+        gap > before.abs() / Decimal::ONE_HUNDRED * Decimal::from(SAME_BUSINESS)
+    })
+}
+
 pub(super) fn fits(value: Option<Decimal>) -> Found<Decimal> {
     value.ok_or_else(|| "A figure is zero or too large to calculate with".to_owned())
 }
@@ -111,16 +142,29 @@ impl<'a> Facts<'a> {
             jump: None,
         };
         facts.years = facts.years_in_a_row();
-        (facts.bars, facts.jump) = split_at_jump(evidence.prices, Market::India);
+        (facts.bars, facts.jump) = split_at_jump(evidence.prices, facts.market());
         facts
     }
 
+    pub fn market(&self) -> Market {
+        match self.evidence.us {
+            Some(_) => Market::UnitedStates,
+            None => Market::India,
+        }
+    }
+
     fn years_in_a_row(&self) -> Vec<Period> {
-        let years = self.evidence.figures.iter().map(|f| f.figure.period);
+        // Some quarterly reports in the United States also state the last twelve
+        // months, which are no financial year.
+        let us = self.market() == Market::UnitedStates;
+        let figures = self.evidence.figures.iter();
+        let years = figures.filter(|f| !us || f.audited != Some(false));
+        let years = years.map(|f| f.figure.period);
         let years = years.filter(|p| p.length() == Some(PeriodLength::Year));
+        let years: BTreeSet<Period> = years.collect();
+        let years = years.into_iter();
         let mut known: Vec<Period> = years.filter(|year| self.profit(*year).is_ok()).collect();
         known.sort_by_key(|year| std::cmp::Reverse(year.end()));
-        known.dedup();
         let mut row: Vec<Period> = Vec::new();
         for year in known {
             let follows = |later: &Period| later.start() == year.end().tomorrow().ok();
@@ -166,13 +210,64 @@ impl<'a> Facts<'a> {
         found.ok_or_else(|| format!("{}: {} is not stored", period.title(), metric.label()))
     }
 
-    /// What the company sells, or for a bank the interest it earns.
+    /// What the company sells, or for a bank in India the interest it earns.
+    /// Banks in the United States state their income after interest paid, which
+    /// follows the interest rates less.
     pub fn sales(&self, period: Period) -> Found<&'a StoredFigure> {
-        let metric = match self.evidence.kind {
-            EntityKind::Bank => Metric::InterestEarned,
-            EntityKind::General | EntityKind::Nbfc => Metric::Revenue,
-        };
-        self.figure(metric, period)
+        let metrics = self.sales_metrics().iter();
+        let mut found = metrics.map(|metric| self.figure(*metric, period));
+        let first = found.next().unwrap_or_else(|| Err(String::new()));
+        first.or_else(|missing| found.find_map(Result::ok).ok_or(missing))
+    }
+
+    pub fn sales_metrics(&self) -> &'static [Metric] {
+        match (self.evidence.kind, self.market()) {
+            (EntityKind::Bank, Market::India) => &[Metric::InterestEarned],
+            (EntityKind::Bank, Market::UnitedStates) => &[Metric::Revenue, Metric::InterestEarned],
+            _ => &[Metric::Revenue],
+        }
+    }
+
+    /// A figure of the latest years, the latest first, as far back as it stands
+    /// for the same business. There are at least two.
+    pub fn comparable(
+        &self,
+        find: impl Fn(Period) -> Found<&'a StoredFigure>,
+    ) -> Found<Vec<&'a StoredFigure>> {
+        let (latest, previous) = self.last_two_years()?;
+        let mut row = vec![find(latest)?, find(previous)?];
+        for year in &self.years[2..] {
+            let later = row[row.len() - 1];
+            let Ok(figure) = find(*year) else { break };
+            // Within one filing all years are counted in the same way.
+            if figure.file_name != later.file_name && is_restated(later) {
+                break;
+            }
+            row.push(figure);
+        }
+        Ok(row)
+    }
+
+    /// The rate for amounts in another currency than the prices, or nothing if
+    /// none is needed.
+    pub fn rate(&self) -> Found<Option<&'a DollarRate>> {
+        let books = self.books();
+        let prices = self.market().currency();
+        if books == prices {
+            return Ok(None);
+        }
+        let rate = self.evidence.us.and_then(|us| us.rate);
+        let rate = rate.filter(|rate| rate.currency == books && prices == Currency::USD);
+        let rate =
+            rate.ok_or_else(|| format!("There is no exchange rate from {prices} to {books}"))?;
+        let last = self.last_bar()?.day;
+        if (rate.day - last).get_days().abs() > OLDEST_RATE_DAYS {
+            return Err(format!(
+                "The exchange rate from {prices} to {books} is from {}, and the last price from {last}",
+                rate.day
+            ));
+        }
+        Ok(Some(rate))
     }
 
     /// The profit that belongs to the company's own shareholders.
@@ -183,7 +278,7 @@ impl<'a> Facts<'a> {
     /// The equity that belongs to the company's own shareholders.
     pub fn equity(&self, day: Date) -> Found<Amount<'a>> {
         let day = Period::Instant(day);
-        if self.evidence.kind == EntityKind::Bank {
+        if self.evidence.kind == EntityKind::Bank && self.market() == Market::India {
             let capital = Amount::from(self.figure(Metric::PaidUpEquity, day)?);
             let reserves = self.figure(Metric::ReservesAndSurplus, day)?;
             return capital.with(reserves.into(), Decimal::checked_add);
@@ -193,14 +288,17 @@ impl<'a> Facts<'a> {
     }
 
     /// Takes the owners' figure, or the total where nobody else has a share in
-    /// it: in the results of one company alone, and in the older layout, whose
-    /// totals leave minority holders out.
+    /// it: in the results of one company alone, in the older layout, whose
+    /// totals leave minority holders out, and in filings with the SEC when the
+    /// earnings per share show it.
     fn owners(&self, owners: Metric, total: Metric, period: Period) -> Found<&'a StoredFigure> {
         self.figure(owners, period).or_else(|missing| {
             let stored = self.figure(total, period).map_err(|_| missing.clone())?;
             let older_layout = self.evidence.kind == EntityKind::General
                 && stored.standard == AccountingStandard::IndianGaap;
-            let all_theirs = self.evidence.basis == Basis::Standalone || older_layout;
+            let all_theirs = self.evidence.basis == Basis::Standalone
+                || older_layout
+                || self.no_minority(period);
             all_theirs.then_some(stored).ok_or(missing)
         })
     }
@@ -211,37 +309,6 @@ impl<'a> Facts<'a> {
             self.profit(*year)
                 .is_ok_and(|p| p.figure.value < Decimal::ZERO)
         })
-    }
-
-    /// The number of shares on a day: their paid-up value divided by the face
-    /// value of one.
-    pub fn shares_on(&self, day: Date) -> Found<Amount<'a>> {
-        let day = Period::Instant(day);
-        let paid_up = self.figure(Metric::PaidUpEquity, day)?;
-        let face_value = self.figure(Metric::FaceValue, day)?;
-        let shares = Amount::from(paid_up).with(face_value.into(), Decimal::checked_div)?;
-        if shares.value <= Decimal::ZERO {
-            return Err(format!("{}: there are no paid-up shares", day.title()));
-        }
-        Ok(shares)
-    }
-
-    /// The day of the latest filing that gives the number of shares.
-    pub fn share_count_day(&self) -> Found<Date> {
-        let figures = self.evidence.figures.iter().map(|f| &f.figure);
-        let days = figures.filter(|f| f.metric == Metric::PaidUpEquity);
-        let latest = days.map(|f| f.period.end()).max();
-        latest.ok_or_else(|| "The number of shares is not stored".to_owned())
-    }
-
-    /// What all shares together cost at the last close. The number of shares is
-    /// used in place of the filed earnings per share, because past earnings per
-    /// share do not change when shares are split, and past prices do.
-    pub fn market_value(&self) -> Found<(Amount<'a>, &'a DailyBar)> {
-        let last = self.last_bar()?;
-        let mut value = self.shares_on(self.share_count_day()?)?;
-        value.value = fits(value.value.checked_mul(last.close))?;
-        Ok((value, last))
     }
 
     pub fn last_bar(&self) -> Found<&'a DailyBar> {

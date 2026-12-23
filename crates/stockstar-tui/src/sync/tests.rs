@@ -11,7 +11,7 @@ use std::{
 
 use flate2::{Compression, write::GzEncoder};
 use stockstar_core::{Basis, Metric};
-use stockstar_sources::sec::Sec;
+use stockstar_sources::{ecb::Ecb, sec::Sec};
 
 use super::*;
 use crate::{
@@ -46,6 +46,8 @@ struct Desk {
     busy_before: Arc<Mutex<Option<Date>>>,
     /// Days with a price on which the market was closed.
     closed: Arc<Mutex<BTreeSet<Date>>>,
+    /// The results of Apple at the SEC.
+    sec: Arc<Mutex<String>>,
     /// The HTTP status of the answers.
     status: Arc<AtomicU16>,
 }
@@ -107,6 +109,9 @@ const US_LIST: &str = r#"[
     {"segment":"US_EQ","trading_symbol":"ANOTHER","name":"Another Inc.","foreign_exchange":"NYSE"}
 ]"#;
 
+const RATES: &str = r#"<Envelope xmlns="http://www.gesmes.org/xml/2002-08-01"><Cube>
+    <Cube time="2025-06-04"><Cube currency="USD" rate="1.25"/></Cube></Cube></Envelope>"#;
+
 /// Results of Apple with made-up amounts.
 const SEC_RESULTS: &str =
     include_str!("../../../stockstar-sources/tests/fixtures/sec_company_facts.json");
@@ -146,6 +151,8 @@ impl Desk {
         let abroad = Arc::clone(&us);
         let busy_before = Arc::<Mutex<Option<Date>>>::default();
         let busy = Arc::clone(&busy_before);
+        let sec = Arc::new(Mutex::new(SEC_RESULTS.to_owned()));
+        let results = Arc::clone(&sec);
         let server = FakeServer::start(move |path| {
             let status = code.load(Ordering::SeqCst);
             if status != 200 {
@@ -165,7 +172,9 @@ impl Desk {
                     "form":["10-Q"],"filingDate":["2026-01-30"],"reportDate":["2025-12-27"]}}}"#
                     .into()
             } else if path == "/api/xbrl/companyfacts/CIK0000320193.json" {
-                SEC_RESULTS.into()
+                results.lock().unwrap().clone()
+            } else if path.contains("eurofxref") {
+                RATES.into()
             } else if path.contains("BSE_EQ%7CINE123A01012")
                 || path.contains("BSE_EQ%7CINE789C01016")
             {
@@ -196,6 +205,7 @@ impl Desk {
             us,
             busy_before,
             closed,
+            sec,
             status,
         };
         desk.import("INDAS_1_25042025183000_WEB.xml", COMPANY, None);
@@ -231,6 +241,7 @@ impl Desk {
             upstox: Upstox::for_tests(address, Duration::from_millis(1)).unwrap(),
             dolthub: DoltHub::for_tests(address).unwrap(),
             sec: Sec::for_tests(address).unwrap(),
+            ecb: Ecb::for_tests(address).unwrap(),
         }
     }
 
@@ -838,13 +849,34 @@ async fn a_share_in_the_united_states_has_prices_and_results() {
     let text = desk.shown(|store, out| prices::show(store, "EXMPL", 5, now, out));
     assert!(text.contains("3 days of prices in USD"), "{text}");
     assert!(!text.contains("STALE"), "{text}");
-    let error = rate::one(&desk.store, "AAPL", None, now, &mut Vec::new()).unwrap_err();
-    assert!(
-        error.to_string().contains("only companies in India"),
-        "{error}"
-    );
+    // One year of results is not enough for a rating.
+    let text = desk.shown(|store, out| rate::one(store, "AAPL", None, now, out));
+    assert!(text.contains("The results of 3 full years"), "{text}");
     let text = desk.shown(|store, out| rate::all(store, None, now, out));
-    assert!(text.contains("2 in the United States"), "{text}");
+    assert!(text.contains("1 more company has prices"), "{text}");
+}
+
+/// A company that keeps its books in another currency needs an exchange rate,
+/// and one from the United States does not.
+#[tokio::test]
+async fn exchange_rates_come_with_foreign_results() {
+    let asked = |desk: &Desk| {
+        let requests = desk.server.take_requests();
+        requests.iter().any(|path| path.contains("eurofxref"))
+    };
+    let mut desk = Desk::new(&[]).await;
+    desk.fetch_these(&["AAPL"], THURSDAY, None).await;
+    assert!(!asked(&desk));
+    let euros = SEC_RESULTS.replace("\"USD", "\"EUR");
+    *desk.sec.lock().unwrap() = euros;
+    let (_, text) = desk.fetch_these(&["AAPL"], THURSDAY, None).await;
+    assert!(asked(&desk));
+    assert!(
+        text.contains("Exchange rates of 2025-06-04 from the European Central Bank"),
+        "{text}"
+    );
+    let rate = desk.store.dollar_rate("EUR".parse().unwrap()).unwrap();
+    assert_eq!(rate.unwrap().per_dollar.to_string(), "0.8");
 }
 
 /// The source has the prices of a day some hours after the exchanges close,

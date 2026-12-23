@@ -41,7 +41,7 @@ impl XbrlError {
 
 /// One element with everything inside it.
 #[derive(Debug)]
-pub(super) struct Node {
+pub(crate) struct Node {
     pub namespace: Arc<str>,
     pub name: String,
     pub attributes: Vec<(String, String)>,
@@ -67,7 +67,7 @@ impl Node {
 
 /// Reads the document and passes each direct child of the root to `visit`, so
 /// that only one of them is held as a tree at a time.
-pub(super) fn visit_children(
+pub(crate) fn visit_children(
     bytes: &[u8],
     root: (&str, &str),
     mut visit: impl FnMut(Node) -> Result<(), XbrlError>,

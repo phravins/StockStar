@@ -12,8 +12,8 @@ stockstar [--db FILE] COMMAND [OPTIONS]
 | [`import`](#import) | Read results files | [`companies`](#companies) | What is stored | | |
 | | | [`export`](#export) | PDF, Excel, CSV | | |
 
-`stockstar` alone opens the [dashboard](dashboard.md), where all of this works with a few keys.
-`stockstar --help` lists the commands, and `stockstar help COMMAND` explains one.
+`stockstar` alone opens the [dashboard](dashboard.md), where all of this works with the mouse or
+a few keys. `stockstar --help` lists the commands, and `stockstar help COMMAND` explains one.
 
 ![Searching for a share, fetching prices and rating four companies](images/fetch-and-rate.png)
 
@@ -78,7 +78,8 @@ SAFFRONTEX    INE034W01015  NSE and BSE     SAFFRON TEXTILES LIMITED
 
 ## fetch
 
-Gets the daily prices that are missing and, for companies in the United States, their results.
+Gets the daily prices that are missing and, for companies in the United States, their results and
+the exchange rates that some of them need.
 
 ```sh
 stockstar fetch TCS INFY                # these companies
@@ -140,7 +141,8 @@ stockstar import FILE FOLDER      # these files, and all files in this folder
 
 ## rate
 
-Rates companies in India from 1 to 5 stars, or says what is missing.
+Rates companies from 1 to 5 stars, or says what is missing. A measure that had to be left out is
+named with the reason.
 
 ```sh
 stockstar rate            # all companies, one line each
@@ -249,10 +251,12 @@ For a company in the United States, write `share = "US:AAPL"` in place of the IS
 use these names: `revenue`, `interest_earned`, `interest_expended`, `other_income`,
 `total_income`, `finance_costs`, `depreciation`, `total_expenses`, `gross_profit`,
 `operating_profit`, `profit_before_tax`, `tax_expense`, `net_profit`, `net_profit_owners`,
-`basic_eps`, `diluted_eps`, `total_assets`, `total_equity`, `equity_owners`,
-`total_liabilities`, `equity_and_liabilities`, `reserves_and_surplus`,
-`borrowings_non_current`, `borrowings_current`, `deposits`, `advances`, `gross_npa`,
-`net_npa`, `paid_up_equity`, `face_value` and `cash_from_operations`.
+`net_profit_minority`, `net_profit_ordinary`, `basic_eps`, `diluted_eps`, `total_assets`,
+`total_equity`, `equity_owners`, `equity_minority`, `equity_preferred`, `total_liabilities`,
+`equity_and_liabilities`, `reserves_and_surplus`, `borrowings_non_current`,
+`borrowings_current`, `borrowings`, `deposits`, `advances`, `gross_npa`, `net_npa`,
+`paid_up_equity`, `face_value`, `cash_from_operations`, `shares_outstanding`, `average_shares`
+and `public_float`.
 
 ---
 

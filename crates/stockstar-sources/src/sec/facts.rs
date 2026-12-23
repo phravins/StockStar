@@ -13,7 +13,10 @@ use stockstar_core::{
     SourceRecord, clean_text, parse_date,
 };
 
-use super::tags::{Form, INSURANCE_REVENUE, TAXONOMIES, form, tags};
+use super::{
+    debt,
+    tags::{COVER, COVER_TAGS, Form, INSURANCE_REVENUE, TAXONOMIES, form, tags},
+};
 use crate::{http::json_place, local_file::sha256_hex};
 
 #[derive(Deserialize)]
@@ -62,8 +65,11 @@ struct Candidate {
 
 struct Filing {
     form: Form,
+    form_name: String,
     filed: Date,
     by_standard: BTreeMap<&'static str, Vec<Candidate>>,
+    /// The numbers on the cover page, which belong to no standard.
+    cover: Vec<Candidate>,
 }
 
 /// Gives one record for each filing with results.
@@ -84,18 +90,26 @@ pub(super) fn read(
                 let Some(raw) = concepts.get(*name) else {
                     continue;
                 };
-                let concept: Concept = serde_json::from_str(raw.get())
-                    .map_err(|e| format!("{name}, {}", json_place(&e)))?;
-                for (unit, facts) in concept.units {
-                    let Some(currency) = currency_of(metric, &unit) else {
-                        continue;
-                    };
-                    for fact in facts {
-                        let tag = format!("{taxonomy}:{name}");
-                        add(&mut filings, standard, metric, currency, rank, tag, &fact)?;
-                    }
-                }
+                let tag = Tag {
+                    metric,
+                    standard: Some(standard),
+                    rank,
+                    name: format!("{taxonomy}:{name}"),
+                };
+                add_all(&mut filings, &tag, raw)?;
             }
+        }
+    }
+    for (metric, name) in COVER_TAGS {
+        let raw = company.facts.get(COVER).and_then(|tags| tags.get(name));
+        if let Some(raw) = raw {
+            let tag = Tag {
+                metric,
+                standard: None,
+                rank: 0,
+                name: format!("{COVER}:{name}"),
+            };
+            add_all(&mut filings, &tag, raw)?;
         }
     }
     let source = SourceRecord {
@@ -111,9 +125,38 @@ pub(super) fn read(
         .collect())
 }
 
-/// Amounts are in a unit such as `USD`, and amounts per share in `USD/shares`.
+/// A tag, and which figure it stands for.
+struct Tag {
+    metric: Metric,
+    /// The standard that the tag belongs to, or none for the cover page.
+    standard: Option<AccountingStandard>,
+    rank: usize,
+    name: String,
+}
+
+fn add_all(
+    filings: &mut BTreeMap<String, Filing>,
+    tag: &Tag,
+    raw: &RawValue,
+) -> Result<(), String> {
+    let concept: Concept =
+        serde_json::from_str(raw.get()).map_err(|e| format!("{}, {}", tag.name, json_place(&e)))?;
+    for (unit, facts) in concept.units {
+        let Some(currency) = currency_of(tag.metric, &unit) else {
+            continue;
+        };
+        for fact in facts {
+            add(filings, tag, currency, &fact)?;
+        }
+    }
+    Ok(())
+}
+
+/// Amounts are in a unit such as `USD`, amounts per share in `USD/shares`, and
+/// numbers of shares in `shares`.
 fn currency_of(metric: Metric, unit: &str) -> Option<Currency> {
     let code = match metric.kind() {
+        kind if kind.is_count() => return (unit == "shares").then_some(Currency::NONE),
         MetricKind::PerShare => unit.strip_suffix("/shares")?,
         _ => unit,
     };
@@ -122,23 +165,23 @@ fn currency_of(metric: Metric, unit: &str) -> Option<Currency> {
 
 fn add(
     filings: &mut BTreeMap<String, Filing>,
-    standard: AccountingStandard,
-    metric: Metric,
+    from: &Tag,
     currency: Currency,
-    rank: usize,
-    tag: String,
     fact: &Fact,
 ) -> Result<(), String> {
+    let (metric, tag) = (from.metric, &from.name);
     let (Some(form), Some(value)) = (form(fact.form), fact.val) else {
         return Ok(());
     };
     let day = |raw: &str| parse_date(raw).ok_or_else(|| format!("{tag} has a date that is none"));
     let (filed, end) = (day(fact.filed)?, day(fact.end)?);
     let period = match (metric.kind(), fact.start) {
-        (MetricKind::Flow | MetricKind::PerShare, Some(start)) => {
+        (MetricKind::Flow | MetricKind::PerShare | MetricKind::AverageCount, Some(start)) => {
             Period::duration(day(start)?, end).map_err(|e| format!("{tag}: {e}"))?
         }
-        (MetricKind::Balance | MetricKind::EndOfPeriod, None) => Period::Instant(end),
+        (MetricKind::Balance | MetricKind::EndOfPeriod | MetricKind::Count, None) => {
+            Period::Instant(end)
+        }
         _ => return Ok(()),
     };
     // One month, or everything since the company began, is not a result that
@@ -157,17 +200,22 @@ fn add(
         .map_err(|_| format!("{tag} has a value that is not a number"))?;
     let filing = filings.entry(fact.accn.to_owned()).or_insert(Filing {
         form,
+        form_name: fact.form.to_owned(),
         filed,
         by_standard: BTreeMap::new(),
+        cover: Vec::new(),
     });
-    let candidates = filing.by_standard.entry(standard.code()).or_default();
+    let candidates = match from.standard {
+        Some(standard) => filing.by_standard.entry(standard.code()).or_default(),
+        None => &mut filing.cover,
+    };
     candidates.push(Candidate {
         metric,
         period,
         currency,
         value: value.normalize(),
-        rank,
-        tag,
+        rank: from.rank,
+        tag: tag.clone(),
     });
     Ok(())
 }
@@ -185,8 +233,9 @@ fn record(
         .max_by_key(|(_, candidates)| candidates.len())?;
     let standard: AccountingStandard = standard.parse().ok()?;
     let currency = own_currency(&candidates)?;
-    let candidates = candidates.into_iter().filter(|c| c.currency == currency);
-    let (figures, held) = choose(candidates);
+    let is_ours = |c: &Candidate| c.currency == currency || c.currency == Currency::NONE;
+    let candidates = candidates.into_iter().filter(is_ours);
+    let (figures, held) = choose(filing.cover.into_iter().chain(candidates));
     let period = main_period(&figures, filing.form)?;
     Some(FilingRecord {
         share: owner.share.clone(),
@@ -204,6 +253,7 @@ fn record(
             origin: DateOrigin::Source,
         },
         accession: Some(accession),
+        form: Some(filing.form_name),
         source: source.clone(),
         figures,
         held,
@@ -215,7 +265,10 @@ fn record(
 /// currency with the most values is theirs.
 fn own_currency(candidates: &[Candidate]) -> Option<Currency> {
     let mut counts: BTreeMap<&str, (usize, Currency)> = BTreeMap::new();
-    for candidate in candidates {
+    let amounts = candidates
+        .iter()
+        .filter(|candidate| candidate.currency != Currency::NONE);
+    for candidate in amounts {
         let slot = counts.entry(candidate.currency.as_str());
         slot.or_insert((0, candidate.currency)).0 += 1;
     }
@@ -230,7 +283,12 @@ fn own_currency(candidates: &[Candidate]) -> Option<Currency> {
 fn choose(candidates: impl Iterator<Item = Candidate>) -> (Vec<Figure>, Vec<HeldFact>) {
     let mut best: BTreeMap<(Metric, Period), Vec<Candidate>> = BTreeMap::new();
     let mut largest_sales: BTreeMap<Period, Decimal> = BTreeMap::new();
+    let mut debts: BTreeMap<Period, Vec<Candidate>> = BTreeMap::new();
     for candidate in candidates {
+        if candidate.metric == Metric::Borrowings && candidate.tag.starts_with(US_GAAP) {
+            debts.entry(candidate.period).or_default().push(candidate);
+            continue;
+        }
         // Sales with the tax on them can be larger than the revenue.
         if candidate.metric == Metric::Revenue && !candidate.tag.contains("IncludingAssessedTax") {
             let largest = largest_sales.entry(candidate.period);
@@ -256,7 +314,7 @@ fn choose(candidates: impl Iterator<Item = Candidate>) -> (Vec<Figure>, Vec<Held
     for ((metric, period), candidates) in best {
         let values: BTreeSet<Decimal> = candidates.iter().map(|c| c.value).collect();
         let first = &candidates[0];
-        if values.len() > 1 {
+        if values.len() > 1 && !are_rounded(metric, &values) {
             let values: Vec<_> = values.iter().map(Decimal::to_string).collect();
             held.push(HeldFact {
                 metric,
@@ -292,9 +350,92 @@ fn choose(candidates: impl Iterator<Item = Candidate>) -> (Vec<Figure>, Vec<Held
             tag: first.tag.clone(),
         });
     }
+    figures.extend(
+        debts
+            .iter()
+            .filter_map(|(day, parts)| all_debt(*day, parts)),
+    );
+    add_owners(&mut figures, &held);
     leave_out_lone_totals(&mut figures);
     hold_unbalanced(&mut figures, &mut held);
     (figures, held)
+}
+
+/// The start of a tag of the American standard.
+const US_GAAP: &str = "us-gaap:";
+
+fn all_debt(day: Period, parts: &[Candidate]) -> Option<Figure> {
+    let value = |name: &str| {
+        let of_tag = parts
+            .iter()
+            .filter(|part| part.tag[US_GAAP.len()..] == *name);
+        let mut values = of_tag.map(|part| part.value);
+        let first = values.next()?;
+        values.all(|other| other == first).then_some(first)
+    };
+    let (sum, tag) = debt::total(value)?;
+    Some(Figure {
+        metric: Metric::Borrowings,
+        period: day,
+        value: sum,
+        currency: parts.first()?.currency,
+        tag,
+    })
+}
+
+/// The cover page counts single shares, and the balance sheet often thousands or
+/// millions of them.
+fn are_rounded(metric: Metric, values: &BTreeSet<Decimal>) -> bool {
+    let (Some(least), Some(most)) = (values.first(), values.last()) else {
+        return false;
+    };
+    metric == Metric::SharesOutstanding
+        && *least > Decimal::ZERO
+        && (most - least) * Decimal::ONE_HUNDRED <= *least
+}
+
+/// What belongs to the company's own shareholders, for filings that state only
+/// the total and the part of minority holders.
+fn add_owners(figures: &mut Vec<Figure>, held: &[HeldFact]) {
+    for (owners, total, minority) in [
+        (
+            Metric::NetProfitOwners,
+            Metric::NetProfit,
+            Metric::NetProfitMinority,
+        ),
+        (
+            Metric::EquityOwners,
+            Metric::TotalEquity,
+            Metric::EquityMinority,
+        ),
+    ] {
+        // Two values that contradict each other are not replaced by a third.
+        if held.iter().any(|held| held.metric == owners) {
+            continue;
+        }
+        let of = |metric: Metric| -> BTreeMap<Period, &Figure> {
+            let figures = figures.iter().filter(|figure| figure.metric == metric);
+            figures.map(|figure| (figure.period, figure)).collect()
+        };
+        let (stated, minority) = (of(owners), of(minority));
+        let missing = of(total)
+            .into_iter()
+            .filter(|(period, _)| !stated.contains_key(period));
+        let found: Vec<Figure> = missing
+            .filter_map(|(period, total)| {
+                let theirs = minority.get(&period)?;
+                let name = theirs.tag.rsplit(':').next()?;
+                Some(Figure {
+                    metric: owners,
+                    period,
+                    value: total.value.checked_sub(theirs.value)?,
+                    currency: total.currency,
+                    tag: format!("{} - {name}", total.tag),
+                })
+            })
+            .collect();
+        figures.extend(found);
+    }
 }
 
 /// Notes often repeat the total assets of an earlier day in a changed form and

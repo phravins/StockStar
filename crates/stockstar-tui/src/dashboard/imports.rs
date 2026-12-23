@@ -13,6 +13,7 @@ use ratatui::{
 use stockstar_core::clean_text;
 
 use super::{
+    mouse::{Spot, Spots, below_header},
     step_in,
     theme::{self, Tone, heading, panel},
     worker::FileState,
@@ -108,6 +109,10 @@ impl Imports {
         }
     }
 
+    pub fn pick_row(&mut self, row: usize) {
+        self.table.select((row < self.files.len()).then_some(row));
+    }
+
     /// Acts on a key, and gives the files that are to be imported.
     pub fn act_on(&mut self, key: KeyCode) -> Option<Vec<PathBuf>> {
         let wanted: Vec<usize> = match key {
@@ -167,7 +172,7 @@ impl Imports {
         (tone, text)
     }
 
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, spots: &mut Spots) {
         let [folder, list, detail] = Layout::vertical([
             Constraint::Length(3),
             Constraint::Fill(1),
@@ -175,7 +180,8 @@ impl Imports {
         ])
         .areas(area);
         self.draw_folder(frame, folder);
-        self.draw_list(frame, list);
+        spots.add(folder, Spot::Folder);
+        self.draw_list(frame, list, spots);
         self.draw_detail(frame, detail);
     }
 
@@ -198,12 +204,13 @@ impl Imports {
         frame.render_widget(Paragraph::new(line).block(block), area);
     }
 
-    fn draw_list(&mut self, frame: &mut Frame, area: Rect) {
+    fn draw_list(&mut self, frame: &mut Frame, area: Rect, spots: &mut Spots) {
         let block = panel(heading(match self.files.len() {
             0 => "Files".to_owned(),
             1 => "1 file".to_owned(),
             count => format!("{count} files"),
         }));
+        let rows_area = below_header(block.inner(area), 1);
         if self.files.is_empty() {
             let mut lines = Vec::new();
             if let Some(trouble) = &self.trouble {
@@ -238,6 +245,7 @@ impl Imports {
             .row_highlight_style(theme::picked())
             .block(block);
         frame.render_stateful_widget(list, area, &mut self.table);
+        spots.add_rows(rows_area, 1, self.table.offset(), self.files.len(), 0);
     }
 
     fn draw_detail(&self, frame: &mut Frame, area: Rect) {

@@ -37,6 +37,7 @@ fn figure(metric: Metric, period: &str, value: Decimal) -> StoredFigure {
         file_name: "INDAS_104853_1093217_12052026070812_WEB.xml".into(),
         sha256: "ab".repeat(32),
         fetched_at: "2026-12-22T10:00:00Z".parse().unwrap(),
+        before: None,
     }
 }
 
@@ -69,11 +70,11 @@ fn report(name: &str, scale: Decimal) -> Report {
             let at_end = format!("{year}-03-31");
             use stockstar_core::MetricKind::*;
             match metric.kind() {
-                Flow | PerShare => {
+                Flow | PerShare | AverageCount => {
                     figures.push(figure(*metric, &quarter, -amount));
                     figures.push(figure(*metric, &period, amount));
                 }
-                Balance | EndOfPeriod => figures.push(figure(*metric, &at_end, amount)),
+                Balance | EndOfPeriod | Count => figures.push(figure(*metric, &at_end, amount)),
             }
         }
     }
@@ -85,6 +86,7 @@ fn report(name: &str, scale: Decimal) -> Report {
         prices_to: Some(last),
         rescaled_on: None,
         today: last.tomorrow().unwrap(),
+        us: None,
     });
     let held = (1..=40).map(|day| HeldBar {
         day: last.saturating_sub(day.days()),

@@ -11,12 +11,20 @@ use stockstar_core::{SourceKind, rating::CheckState};
 
 use super::{
     company::Company,
+    mouse::{Spots, below_header},
     theme::{self, Tone, heading, panel, right},
 };
 use crate::format::amount;
 
-pub fn draw(frame: &mut Frame, area: Rect, company: &Company, table: &mut TableState) {
-    let checks = company.assessment.as_ref().map_or(0, |a| a.checks.len());
+pub fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    company: &Company,
+    table: &mut TableState,
+    spots: &mut Spots,
+) {
+    let checks = company.assessment.as_ref();
+    let checks = checks.map_or(0, |a| a.checks.len() + a.left_out.len());
     let checks = match u16::try_from(checks).unwrap_or(0) {
         0 => 0,
         // In a small window the figures need the room more.
@@ -38,7 +46,7 @@ pub fn draw(frame: &mut Frame, area: Rect, company: &Company, table: &mut TableS
         draw_checks(frame, checks, company);
     }
     draw_prices(frame, prices, company);
-    draw_figures(frame, figures, company, table);
+    draw_figures(frame, figures, company, table, spots);
     draw_detail(frame, detail, company, table.selected());
 }
 
@@ -66,11 +74,21 @@ fn draw_checks(frame: &mut Frame, area: Rect, company: &Company) {
         };
         let line = Line::from(vec![
             Span::styled(format!("● {:<12}", check.state.label()), tone.style()),
-            Span::from(format!("{:<20}", check.kind.label())).bold(),
+            Span::from(format!("{:<24}", check.kind.label())).bold(),
             Span::styled(check.detail.as_str(), theme::quiet()),
         ]);
         theme::fit(line, area.width.saturating_sub(4))
     });
+    let left_out = company.assessment.iter().flat_map(|a| &a.left_out);
+    let left_out = left_out.map(|left| {
+        let line = Line::from(vec![
+            Span::styled("● left out    ", Tone::Middling.style()),
+            Span::from(format!("{:<24}", left.measure.label())).bold(),
+            Span::styled(left.because.as_str(), theme::quiet()),
+        ]);
+        theme::fit(line, area.width.saturating_sub(4))
+    });
+    let lines = left_out.chain(lines);
     let mut title = heading(format!("Checks of {}", company.name()));
     title.push_span(Span::styled(
         format!("  {passed} of {count} passed"),
@@ -122,12 +140,19 @@ fn draw_prices(frame: &mut Frame, area: Rect, company: &Company) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn draw_figures(frame: &mut Frame, area: Rect, company: &Company, table: &mut TableState) {
+fn draw_figures(
+    frame: &mut Frame,
+    area: Rect,
+    company: &Company,
+    table: &mut TableState,
+    spots: &mut Spots,
+) {
     let mut title = heading("Where each figure came from");
     if let Some(basis) = company.basis {
         title.push_span(Span::styled(format!("  {basis}"), theme::quiet()));
     }
     let block = panel(title);
+    let rows_area = below_header(block.inner(area), 1);
     if company.figures.is_empty() {
         let text = Line::styled("No figures are stored", theme::quiet());
         frame.render_widget(Paragraph::new(text).block(block), area);
@@ -150,7 +175,7 @@ fn draw_figures(frame: &mut Frame, area: Rect, company: &Company, table: &mut Ta
     });
     let mut names = vec![Cell::from("Figure"), "Period".into(), right("Value")];
     let mut widths = vec![
-        Constraint::Length(28),
+        Constraint::Length(33),
         Constraint::Length(22),
         Constraint::Min(18),
     ];
@@ -166,6 +191,7 @@ fn draw_figures(frame: &mut Frame, area: Rect, company: &Company, table: &mut Ta
     let row = table.selected().unwrap_or(0).min(company.figures.len() - 1);
     table.select(Some(row));
     frame.render_stateful_widget(list, area, table);
+    spots.add_rows(rows_area, 1, table.offset(), company.figures.len(), 0);
 }
 
 fn draw_detail(frame: &mut Frame, area: Rect, company: &Company, row: Option<usize>) {

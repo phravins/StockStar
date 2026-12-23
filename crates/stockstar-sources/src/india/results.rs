@@ -201,6 +201,7 @@ impl ResultsFile {
             period: self.period,
             filed,
             accession: None,
+            form: None,
             source: SourceRecord {
                 kind: SourceKind::NseFiling,
                 file_name: file.name.clone(),
@@ -489,6 +490,9 @@ fn usable_period(metric: Metric, period: Option<Period>) -> Result<Period, Strin
         (MetricKind::Flow | MetricKind::PerShare, Period::Duration { .. }) => Ok(period),
         (MetricKind::Balance, Period::Instant(_)) => Ok(period),
         (MetricKind::EndOfPeriod, _) => Ok(Period::Instant(period.end())),
+        (MetricKind::Count | MetricKind::AverageCount, _) => {
+            Err("results in India do not count shares".to_owned())
+        }
         (MetricKind::Balance, _) => Err(format!("it covers {period} instead of one date")),
         (_, _) => Err(format!("it is dated {period} instead of covering a period")),
     }

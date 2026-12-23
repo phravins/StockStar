@@ -20,7 +20,7 @@ cargo run -- --db test.db search tata steel
 | Crate | Job |
 | --- | --- |
 | [`stockstar-core`](../crates/stockstar-core) | Types, checks and rating; no network or disk access |
-| [`stockstar-sources`](../crates/stockstar-sources) | One adapter per data source: Upstox, DoltHub, the SEC and XBRL files |
+| [`stockstar-sources`](../crates/stockstar-sources) | One adapter per data source: Upstox, DoltHub, the SEC, the European Central Bank and XBRL files |
 | [`stockstar-store`](../crates/stockstar-store) | SQLite schema, migrations and queries |
 | [`stockstar-export`](../crates/stockstar-export) | PDF, Excel and CSV files |
 | [`stockstar-tui`](../crates/stockstar-tui) | The `stockstar` program: the commands, and the dashboard in `src/dashboard` |
@@ -60,8 +60,21 @@ cargo deny --locked check && cargo audit
 
 The tests of the dashboard press keys and read the screen that it draws in memory
 ([`tests.rs`](../crates/stockstar-tui/src/dashboard/tests.rs)). The others talk to stand-ins
-for Upstox, DoltHub and the SEC on your own computer. To check the real connection to Upstox
-with five companies, run `cargo run -p stockstar-sources --example zz_probe`.
+for the sources on your own computer. To check the real connection to Upstox with five companies,
+run `cargo run -p stockstar-sources --example zz_probe`. With a token it also saves the answers
+about their results in `target/upstox-answers`.
+
+### Testing the stars on past years
+
+```sh
+cargo run --release -p stockstar-tui --example zz_backtest fetch 120
+cargo run --release -p stockstar-tui --example zz_backtest
+```
+
+The first command gets companies in the United States and ten years of their prices, which takes
+hours. The second rates them on past days with nothing but the results filed by then, and compares
+the stars with the year after. Run it before and after a change to the rules, and choose with the
+first half of the companies only.
 
 A new command or option has to be described in [`commands.md`](commands.md), or a test fails.
 

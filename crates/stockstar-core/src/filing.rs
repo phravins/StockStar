@@ -106,8 +106,11 @@ coded_enum! {
     /// Lenders need their own rating rules, so the kind is stored on import.
     EntityKind, "company kind" {
         General = "general", "General";
-        Nbfc = "nbfc", "NBFC";
+        Nbfc = "nbfc", "Lender";
         Bank = "bank", "Bank";
+        Reit = "reit", "Property trust";
+        /// Also shell companies that only look for a business to buy.
+        Fund = "fund", "Fund or shell";
     }
 }
 
@@ -152,6 +155,10 @@ pub struct Currency([u8; 3]);
 impl Currency {
     pub const INR: Self = Self(*b"INR");
     pub const USD: Self = Self(*b"USD");
+    pub const EUR: Self = Self(*b"EUR");
+    /// The code of ISO 4217 for things that are no money, such as a number of
+    /// shares.
+    pub const NONE: Self = Self(*b"XXX");
 
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.0).unwrap_or("???")
@@ -211,6 +218,10 @@ pub struct Figure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredFigure {
     pub figure: Figure,
+    /// What the filing before this one gave for the same period, if it had the
+    /// figure too. Another value there means that the company changed what it
+    /// counts, for example after it sold a part of its business.
+    pub before: Option<Decimal>,
     pub standard: AccountingStandard,
     pub audited: Option<bool>,
     pub filed: FilingDate,
@@ -246,6 +257,8 @@ pub struct FilingRecord {
     pub filed: FilingDate,
     /// The number of the filing, when one file holds many of them.
     pub accession: Option<String>,
+    /// The name of the form, for example 10-K, if the source has one.
+    pub form: Option<String>,
     pub source: SourceRecord,
     pub figures: Vec<Figure>,
     pub held: Vec<HeldFact>,

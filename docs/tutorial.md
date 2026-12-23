@@ -3,8 +3,8 @@
 This tutorial takes you from the first start to a rated company with a PDF report. It takes
 about ten minutes. You need no experience with terminals.
 
-Every step works in two ways: in the [dashboard](dashboard.md), with a few keys, or with a
-command. Use what you like better, and mix them as you want.
+Every step works in two ways: in the [dashboard](dashboard.md), with a few keys or the mouse, or
+with a command. Use what you like better, and mix them as you want.
 
 The company here, Saffron Industries, is made up. Use a real one in its place, such as
 `TATASTEEL`, and your terminal shows the real numbers.
@@ -213,18 +213,23 @@ files for other programs. This also works without results; the report then has t
 
 ## 8. Companies in the United States
 
-These are easier, because their results come by themselves. In the dashboard press **a** and
-type the name or the symbol. In commands, write `US:` in front of the symbol:
+These are easier, because their results come by themselves, and the stars with them. In the
+dashboard press **a** and type the name or the symbol. In commands, write `US:` in front of the
+symbol:
 
 ```console
 $ stockstar search apple
 $ stockstar fetch US:AAPL
+$ stockstar rate US:AAPL
 $ stockstar export US:AAPL
 ```
 
 The open source for these prices is slow. The first time takes about five minutes, for one
 share or for ten, so name several at once: `stockstar fetch US:AAPL US:MSFT US:NVDA`.
-Companies in the United States have no stars yet.
+
+About half of the companies there have [no stars](analysis.md#companies-in-the-united-states),
+and StockStar says why. Common reasons are fewer than three years of results, no revenue, and
+foreign companies whose share stands for an unknown number of their own shares.
 
 ![Closing prices of NSE and BSE, a share only on BSE, and a company in the United States](images/bse-and-us.png)
 
@@ -251,7 +256,8 @@ download.
 | The terminal does not find `stockstar` | Close the terminal and open a new one. If that does not help, [install it](install.md) again |
 | `no share has the symbol or ISIN …` | Look for the symbol with `stockstar search NAME` |
 | `no results are stored for …` | Do [step 5](#5-add-its-results) |
-| `no rating` in the list | Run `stockstar rate SYMBOL`. It names the figure that is missing |
+| `no rating` in the list | Run `stockstar rate SYMBOL`. It says what is missing or does not fit |
+| `9 of 11 measures` next to the stars | Two measures could not be worked out. `stockstar rate SYMBOL` names them |
 | `STALE` next to the stars | New results or prices are due. In the dashboard press `r`, then open the company and press `4`. With commands: `stockstar fetch` and `stockstar results SYMBOL` |
 | `the source is busy and gave no prices before …` | What came is stored. Run the same `fetch` later, and it goes on from there |
 | Boxes in place of the stars or the logo | Use a newer terminal, on Windows [Windows Terminal](https://aka.ms/terminal) |

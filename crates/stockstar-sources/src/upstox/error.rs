@@ -9,6 +9,13 @@ pub enum UpstoxError {
          split"
     )]
     UnknownShare,
+    #[error(
+        "Upstox does not accept the token; it may be incomplete or older than a year. Make a new \
+         one under Analytics on account.upstox.com/developer/apps"
+    )]
+    BadToken,
+    #[error("no Upstox token is stored")]
+    NoToken,
     #[error("Upstox refused the request: {message} ({code})")]
     Refused { code: String, message: String },
     #[error("Upstox is not available now (HTTP {0}); try again later")]

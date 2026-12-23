@@ -17,7 +17,7 @@ use krilla::{
 };
 use page::{GREY, HEIGHT, INK, LEFT, LINE, Mark, Pages, RIGHT, Rgb, WIDTH, YELLOW};
 use stockstar_core::{
-    Digits, Market,
+    Digits,
     rating::{Verdict, since_last_jump},
 };
 
@@ -158,15 +158,14 @@ fn title(pages: &mut Pages, report: &Report) {
     }
     let words = match &verdict {
         Some((Verdict::Rated { points, .. }, _)) => {
+            let measures = report.assessment.as_ref().and_then(tables::measures);
             format!(
-                "{} of 5 points",
-                Cell::Number(*points, 2).to_text(report.digits())
+                "{} of 5 points{}",
+                Cell::Number(*points, 2).to_text(report.digits()),
+                measures.map_or(String::new(), |measures| format!(", {measures}"))
             )
         }
         Some(_) => "No rating".to_owned(),
-        None if report.market() == Market::UnitedStates => {
-            "Not rated, as only shares in India are so far".to_owned()
-        }
         None => "No results stored, so no rating".to_owned(),
     };
     pages.y = if count.is_some() {

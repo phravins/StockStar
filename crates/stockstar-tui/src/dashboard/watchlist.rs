@@ -20,11 +20,12 @@ use stockstar_core::{
 use stockstar_store::{CompanySummary, Store};
 
 use super::{
+    mouse::{Spot, Spots, below_header},
     step_in,
     theme::{self, Tone, heading, panel},
 };
 use crate::{
-    commands::rate::rate,
+    commands::rate::{measures, rate},
     format::{price, sign},
     logo,
     sync::is_stale,
@@ -149,6 +150,11 @@ impl Watchlist {
         self.row = table.selected().unwrap_or(0);
     }
 
+    /// Picks a row, counted as in `row`.
+    pub fn pick_row(&mut self, row: usize) {
+        self.row = row.min(self.rows().saturating_sub(1));
+    }
+
     pub fn pick(&mut self, share: &ShareId) {
         let mut shown = self.shown.iter();
         let place = shown.position(|place| self.entries[*place].company.share == *share);
@@ -176,13 +182,17 @@ impl Watchlist {
         shares.cloned().collect()
     }
 
-    /// The companies that lack the prices of days that are over.
+    /// The companies that lack the prices of days that are over, and those with
+    /// results from an earlier version, which had no number of shares.
     pub fn behind(&self, store: &Store, now: Timestamp) -> Result<Vec<ShareId>> {
         let mut behind = Vec::new();
         for entry in &self.entries {
             let share = &entry.company.share;
             let history = store.price_history(share)?;
-            if history.is_none_or(|history| is_stale(share.market(), &history, now)) {
+            let is_old = share.market() == Market::UnitedStates
+                && entry.company.filings > 0
+                && entry.company.yearly_form.is_none();
+            if is_old || history.is_none_or(|history| is_stale(share.market(), &history, now)) {
                 behind.push(share.clone());
             }
         }
@@ -212,7 +222,7 @@ impl Watchlist {
         Ok(worked)
     }
 
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, spots: &mut Spots) {
         let is_searching = !self.query.trim().is_empty();
         let help_height = if area.height >= 24 { 5 } else { 0 };
         let mine = u16::try_from(self.shown.len()).unwrap_or(u16::MAX);
@@ -226,13 +236,14 @@ impl Watchlist {
         let [search, list, below] =
             Layout::vertical([Constraint::Length(3), list, below]).areas(area);
         self.draw_search(frame, search);
+        spots.add(search, Spot::Search);
         if self.entries.is_empty() && !is_searching {
             draw_welcome(frame, list);
         } else {
-            self.draw_list(frame, list);
+            self.draw_list(frame, list, spots);
         }
         if is_searching {
-            self.draw_others(frame, below);
+            self.draw_others(frame, below, spots);
         } else if help_height > 0 {
             draw_help(frame, below);
         }
@@ -250,7 +261,7 @@ impl Watchlist {
             let text = if self.typing {
                 "type a name, for example tata steel"
             } else {
-                "press / to search all shares in India and the United States"
+                "click or press / to search all shares in India and the US"
             };
             line.push_span(Span::styled(text, theme::quiet()));
         }
@@ -261,7 +272,7 @@ impl Watchlist {
         frame.render_widget(Paragraph::new(line).block(block), area);
     }
 
-    fn draw_list(&mut self, frame: &mut Frame, area: Rect) {
+    fn draw_list(&mut self, frame: &mut Frame, area: Rect, spots: &mut Spots) {
         let mut title = heading("Watchlist");
         let count = self.shown.len();
         if count != self.entries.len() {
@@ -269,7 +280,8 @@ impl Watchlist {
             title.push_span(Span::styled(of_all, theme::quiet()));
         }
         let block = panel(title);
-        let width = block.inner(area).width;
+        let inner = block.inner(area);
+        let width = inner.width;
         // What a narrow window has no room for is left out, column by column.
         let (has_names, has_dates, has_results) = (width >= 70, width >= 88, width >= 120);
         // Every second line stays empty when all rows fit that way.
@@ -339,10 +351,13 @@ impl Watchlist {
             .block(block);
         self.table.select((self.row < count).then_some(self.row));
         frame.render_stateful_widget(table, area, &mut self.table);
+        let rows = below_header(inner, 1 + gap);
+        spots.add_rows(rows, 1 + gap, self.table.offset(), count, 0);
     }
 
-    fn draw_others(&mut self, frame: &mut Frame, area: Rect) {
+    fn draw_others(&mut self, frame: &mut Frame, area: Rect, spots: &mut Spots) {
         let block = panel(heading("Other shares: Enter adds one to the watchlist"));
+        let rows_area = below_header(block.inner(area), 1);
         if self.others.is_empty() {
             let text = Line::styled("No other share matches", theme::quiet());
             frame.render_widget(Paragraph::new(text).block(block), area);
@@ -370,6 +385,8 @@ impl Watchlist {
         self.others_table
             .select(self.row.checked_sub(self.shown.len()));
         frame.render_stateful_widget(table, area, &mut self.others_table);
+        let (offset, count) = (self.others_table.offset(), self.others.len());
+        spots.add_rows(rows_area, 1, offset, count, self.shown.len());
     }
 }
 
@@ -401,7 +418,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect) {
         key("q  ", "leave"),
         Line::default(),
         Line::styled(
-            "Everything also works as a command: see stockstar --help",
+            "The mouse works too. For the commands see stockstar --help",
             theme::quiet(),
         ),
     ]);
@@ -438,10 +455,10 @@ fn facts(store: &Store, company: &CompanySummary, now: Timestamp) -> Result<Fact
     let (tone, note) = match (&assessment, &close) {
         (_, None) => (Tone::Neutral, "No prices yet".to_owned()),
         (None, _) if market == Market::UnitedStates => {
-            (Tone::Neutral, "Rated in India only".to_owned())
+            (Tone::Neutral, "No results to rate".to_owned())
         }
         (None, _) => (Tone::Neutral, "Results missing".to_owned()),
-        (Some(assessment), _) => condition(assessment, held, is_behind),
+        (Some(assessment), _) => condition(assessment, market, held, is_behind),
     };
     let stars = assessment.and_then(|assessment| match assessment.verdict {
         Verdict::Rated { stars, .. } => Some(stars),
@@ -456,7 +473,12 @@ fn facts(store: &Store, company: &CompanySummary, now: Timestamp) -> Result<Fact
 }
 
 /// The most important thing to know about the data behind a rating.
-fn condition(assessment: &Assessment, held: usize, is_behind: bool) -> (Tone, String) {
+fn condition(
+    assessment: &Assessment,
+    market: Market,
+    held: usize,
+    is_behind: bool,
+) -> (Tone, String) {
     let state = |kind| {
         let mut checks = assessment.checks.iter();
         checks.find(|check| check.kind == kind).map(|c| c.state)
@@ -472,7 +494,7 @@ fn condition(assessment: &Assessment, held: usize, is_behind: bool) -> (Tone, St
             let is_missing = reasons
                 .iter()
                 .any(|reason| reason.ends_with("is not stored"));
-            let text = if is_missing {
+            let text = if is_missing && market == Market::India {
                 "Results missing"
             } else {
                 "Enter shows why"
@@ -494,6 +516,9 @@ fn condition(assessment: &Assessment, held: usize, is_behind: bool) -> (Tone, St
         0 => {}
         1 => return (Tone::Middling, "1 figure held back".to_owned()),
         count => return (Tone::Middling, format!("{count} figures held back")),
+    }
+    if let Some(measures) = measures(assessment) {
+        return (Tone::Middling, measures);
     }
     let flagged = |check: &&_| {
         let check: &stockstar_core::rating::Check = check;

@@ -147,6 +147,8 @@ type Gap = (Date, DoltHubError);
 #[derive(Debug, Clone)]
 pub struct Found {
     pub pages: BTreeMap<ShareId, Vec<PriceFetch>>,
+    /// The splits that these prices were adjusted for, oldest first.
+    pub splits: BTreeMap<ShareId, Vec<Split>>,
     /// From this day on nothing is missing.
     pub since: Date,
     /// Why there are no prices before `since`, if they were asked for too.
@@ -207,6 +209,7 @@ impl DoltHub {
             .collect();
         let mut found = Found {
             pages: BTreeMap::new(),
+            splits: BTreeMap::new(),
             since: first,
             trouble: None,
         };
@@ -235,7 +238,8 @@ impl DoltHub {
         for (share, pages) in &mut found.pages {
             let own = share.us_symbol().and_then(|symbol| splits.get(symbol));
             let stored = stored.get(share).map_or(&[][..], Vec::as_slice);
-            adjust(pages, own.map_or(&[], Vec::as_slice), stored);
+            let counted = adjust(pages, own.map_or(&[], Vec::as_slice), stored);
+            found.splits.insert(share.clone(), counted);
         }
         Ok(found)
     }
@@ -516,10 +520,10 @@ fn bad(reason: &str) -> DoltHubError {
     DoltHubError::BadResponse(reason.to_owned())
 }
 
-/// Splits count for all pages together.
-fn adjust(pages: &mut [PriceFetch], own: &[Split], stored: &[DailyBar]) {
+/// Splits count for all pages together. Gives those that counted.
+fn adjust(pages: &mut [PriceFetch], own: &[Split], stored: &[DailyBar]) -> Vec<Split> {
     let mut bars: Vec<DailyBar> = pages.iter().flat_map(|page| page.bars.clone()).collect();
-    splits::apply(&mut bars, own);
+    let counted = splits::apply(&mut bars, own);
     splits::to_scale_of(stored, &mut bars, own);
     bars.iter_mut().for_each(splits::round);
     let mut bars = bars.into_iter();
@@ -527,6 +531,7 @@ fn adjust(pages: &mut [PriceFetch], own: &[Split], stored: &[DailyBar]) {
         let count = page.bars.len();
         page.bars = bars.by_ref().take(count).collect();
     }
+    counted
 }
 
 /// The weekdays from the first to the last day in blocks, oldest first.

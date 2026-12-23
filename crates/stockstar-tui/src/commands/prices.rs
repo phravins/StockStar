@@ -3,7 +3,7 @@ use std::{io::Write, sync::Arc};
 use anyhow::{Result, bail, ensure};
 use jiff::{Timestamp, civil::Date};
 use stockstar_core::{Listing, Market, SourceKind};
-use stockstar_sources::{dolthub::DoltHub, sec::Sec, upstox::Upstox};
+use stockstar_sources::{dolthub::DoltHub, ecb::Ecb, sec::Sec, upstox::Upstox};
 use stockstar_store::Store;
 
 use super::{
@@ -22,6 +22,7 @@ pub struct Sources {
     pub upstox: Upstox,
     pub dolthub: DoltHub,
     pub sec: Sec,
+    pub ecb: Ecb,
 }
 
 impl Sources {
@@ -30,6 +31,7 @@ impl Sources {
             upstox: Upstox::new()?,
             dolthub: DoltHub::new()?,
             sec: Sec::new()?,
+            ecb: Ecb::new()?,
         })
     }
 }
@@ -67,7 +69,11 @@ pub async fn fetch(
     );
     shares.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     shares.dedup_by(|a, b| a.id == b.id);
-    let filed = results::from_sec(store, &sources.sec, &shares, out).await?;
+    let mut filed = results::from_sec(store, &sources.sec, &shares, out).await?;
+    if results::need_rates(store, &shares)? {
+        let rates = results::fetch_rates(store, &sources.ecb, out).await?;
+        filed = if filed == Outcome::Good { rates } else { filed };
+    }
 
     let mut jobs = Vec::new();
     let mut complete = 0;
@@ -125,7 +131,7 @@ pub fn show(
     match history.source {
         Some(SourceKind::DoltHub) => writeln!(
             out,
-            "Not compared with a second source, as there is no other open one; not used for ratings"
+            "Not compared with a second source, as there is no other open one"
         )?,
         Some(SourceKind::UpstoxBse) => {
             writeln!(

@@ -4,25 +4,23 @@ use anyhow::{Result, bail};
 use jiff::{Timestamp, ToSpan};
 use rust_decimal::{Decimal, RoundingStrategy};
 use stockstar_core::{
-    Basis, Market,
+    Basis, Currency, Market, Metric, StoredFigure,
     rating::{
-        Assessment, CheckKind, CheckState, Evidence, Reading, Score, Unit, Verdict, YEARS, assess,
+        Assessment, CheckKind, CheckState, Evidence, Reading, Score, Unit, UsShare, Verdict, YEARS,
+        assess,
     },
     to_india_time,
 };
 use stockstar_store::{CompanySummary, Store};
 
-use super::show::{figures_in_force, find, write_heading};
+use super::{
+    shares::listing_of,
+    show::{figures_in_force, find, write_heading},
+};
 use crate::{
     Outcome,
     format::{amount, price},
 };
-
-/// The rules are made for results in India, and the prices of shares in the
-/// United States come from a source that nobody vouches for.
-pub fn is_rated(company: &CompanySummary) -> bool {
-    company.share.market() == Market::India
-}
 
 /// Rates a company from what is stored. Gives `None` when it has no figures on
 /// the basis.
@@ -32,7 +30,7 @@ pub fn rate(
     basis: Option<Basis>,
     now: Timestamp,
 ) -> Result<Option<(Basis, Assessment)>> {
-    let Some(kind) = company.entity_kind.filter(|_| is_rated(company)) else {
+    let Some(kind) = company.entity_kind else {
         return Ok(None);
     };
     let Some((basis, figures)) = figures_in_force(store, company, basis, None)? else {
@@ -41,6 +39,18 @@ pub fn rate(
     let today = to_india_time(now).date();
     let first = today.saturating_sub((YEARS as i64).years());
     let history = store.price_history(&company.share)?;
+    let market = company.share.market();
+    let listing = listing_of(store, company)?;
+    let rate = match foreign_currency(&figures) {
+        Some(currency) if market == Market::UnitedStates => store.dollar_rate(currency)?,
+        _ => None,
+    };
+    let us = UsShare {
+        name: &listing.name,
+        yearly_form: company.yearly_form.as_deref(),
+        newer: company.newer.as_ref(),
+        rate: rate.as_ref(),
+    };
     let assessment = assess(&Evidence {
         kind,
         basis,
@@ -49,8 +59,25 @@ pub fn rate(
         prices_to: history.as_ref().map(|h| h.asked_to),
         rescaled_on: history.and_then(|h| h.rescaled_on),
         today,
+        us: (market == Market::UnitedStates).then_some(us),
     });
     Ok(Some((basis, assessment)))
+}
+
+/// The currency of the latest profit, if it is not the one of prices in the
+/// United States.
+pub fn foreign_currency(figures: &[StoredFigure]) -> Option<Currency> {
+    let figures = figures.iter().map(|stored| &stored.figure);
+    let profits =
+        figures.filter(|f| matches!(f.metric, Metric::NetProfit | Metric::NetProfitOwners));
+    let latest = profits.max_by_key(|figure| figure.period.end())?;
+    Some(latest.currency).filter(|currency| *currency != Currency::USD)
+}
+
+/// How many measures count, if that is not all of them.
+pub fn measures(assessment: &Assessment) -> Option<String> {
+    let (used, all) = assessment.measures();
+    (used < all).then(|| format!("{used} of {all} measures"))
 }
 
 /// One line for each company.
@@ -60,23 +87,15 @@ pub fn all(
     now: Timestamp,
     out: &mut impl Write,
 ) -> Result<Outcome> {
-    let (companies, elsewhere): (Vec<_>, Vec<_>) =
-        store.companies()?.into_iter().partition(is_rated);
-    let (companies, without): (Vec<_>, Vec<_>) = companies
+    let (companies, without): (Vec<_>, Vec<_>) = store
+        .companies()?
         .into_iter()
         .partition(|company| company.filings > 0);
-    let elsewhere = match elsewhere.len() {
-        0 => String::new(),
-        count => format!("{count} in the United States: {NOT_IN_US}"),
-    };
     if companies.is_empty() {
         writeln!(
             out,
             "No results are stored yet, so there is nothing to rate. See: stockstar results SYMBOL"
         )?;
-        if !elsewhere.is_empty() {
-            writeln!(out, "{elsewhere}")?;
-        }
         return Ok(Outcome::Good);
     }
     writeln!(
@@ -100,7 +119,9 @@ pub fn all(
                 let flags = assessment.checks.iter().filter(|check| {
                     check.kind == CheckKind::Freshness && check.state == CheckState::Flagged
                 });
-                let remarks = cap.into_iter().chain(flags.map(|f| f.detail.as_str()));
+                let left_out = measures(&assessment);
+                let remarks = cap.into_iter().chain(left_out.as_deref());
+                let remarks = remarks.chain(flags.map(|f| f.detail.as_str()));
                 (
                     stars(*count),
                     two_places(*points),
@@ -138,14 +159,10 @@ pub fn all(
             "\n{count} prices but no results and cannot be rated yet"
         )?;
     }
-    if !elsewhere.is_empty() {
-        writeln!(out, "\n{elsewhere}")?;
-    }
     writeln!(out, "\n{NOT_ADVICE}")?;
     Ok(Outcome::Good)
 }
 
-const NOT_IN_US: &str = "only companies in India are rated so far";
 const NOT_ADVICE: &str = "Stars come from fixed rules and are not investment advice.";
 
 /// The full account of one rating: every measure, check and value behind it.
@@ -158,14 +175,6 @@ pub fn one(
 ) -> Result<Outcome> {
     let company = find(store, company)?;
     let Some((used, assessment)) = rate(store, &company, basis, now)? else {
-        if !is_rated(&company) {
-            bail!(
-                "{} is listed in the United States, and {NOT_IN_US}; see its results with \
-                 `stockstar show {}`",
-                company.name,
-                company.share
-            );
-        }
         if company.filings == 0 {
             let symbol = company.symbol.as_deref().unwrap_or(company.share.as_str());
             bail!(
@@ -182,7 +191,11 @@ pub fn one(
             points,
             capped,
         } => {
-            writeln!(out, "{}  {} of 5", stars(*count), two_places(*points))?;
+            write!(out, "{}  {} of 5", stars(*count), two_places(*points))?;
+            match measures(&assessment) {
+                Some(measures) => writeln!(out, ", from {measures}")?,
+                None => writeln!(out)?,
+            }
             if *capped {
                 writeln!(out, "Capped, because the latest year ended with a loss")?;
             }
@@ -229,6 +242,15 @@ pub fn one(
             let label = score.measure.label();
             writeln!(out, "  {label:<26}{value:>12}{:>8}{note}", score.points)?;
         }
+        let left_out = assessment.left_out.iter();
+        for left in left_out.filter(|left| left.factor == factor.factor) {
+            let label = left.measure.label();
+            writeln!(
+                out,
+                "  {label:<26}{:>12}{:>8}   {}",
+                "left out", "-", left.because
+            )?;
+        }
     }
 
     writeln!(out, "\nChecks")?;
@@ -241,12 +263,12 @@ pub fn one(
             check.detail
         )?;
     }
-    write_sources(&assessment, out)?;
+    write_sources(&assessment, company.share.market(), out)?;
     writeln!(out, "\n{NOT_ADVICE}")?;
     Ok(Outcome::Good)
 }
 
-fn write_sources(assessment: &Assessment, out: &mut impl Write) -> Result<()> {
+fn write_sources(assessment: &Assessment, market: Market, out: &mut impl Write) -> Result<()> {
     let scores = || assessment.factors.iter().flat_map(|f| &f.scores);
     let mut figures: Vec<_> = scores().flat_map(|score| &score.figures).collect();
     figures.sort_by_key(|f| (f.figure.metric, std::cmp::Reverse(f.figure.period.end())));
@@ -260,7 +282,7 @@ fn write_sources(assessment: &Assessment, out: &mut impl Write) -> Result<()> {
         let figure = &stored.figure;
         writeln!(
             out,
-            "  {:<30}{:<22}{:>22}  filed {} v{}  {}",
+            "  {:<34}{:<22}{:>22}  filed {} v{}  {}",
             figure.metric.label(),
             figure.period.title(),
             amount(figure),
@@ -270,10 +292,10 @@ fn write_sources(assessment: &Assessment, out: &mut impl Write) -> Result<()> {
         )?;
     }
     for (day, close) in closes {
-        let price = format!("INR {}", price(*close, Market::India));
+        let price = format!("{} {}", market.currency(), price(*close, market));
         writeln!(
             out,
-            "  {:<30}{:<22}{price:>22}",
+            "  {:<34}{:<22}{price:>22}",
             "Closing price",
             day.to_string()
         )?;

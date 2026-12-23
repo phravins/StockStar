@@ -62,6 +62,7 @@ pub(super) async fn run(
         let stored = group.iter().map(|job| &job.stored);
         let stored = ids.iter().cloned().zip(stored.cloned()).collect();
         let mut pages: BTreeMap<ShareId, Vec<Vec<PriceFetch>>> = BTreeMap::new();
+        let mut splits: BTreeMap<ShareId, Option<Date>> = BTreeMap::new();
         let mut trouble = None;
         let mut gap = None;
         for (first, last) in &ranges {
@@ -69,6 +70,11 @@ pub(super) async fn run(
                 Ok(found) => {
                     for (share, found) in found.pages {
                         pages.entry(share).or_default().push(found);
+                    }
+                    for (share, counted) in found.splits {
+                        let last = counted.last().map(|split| split.day);
+                        let known = splits.entry(share).or_default();
+                        *known = last.max(*known);
                     }
                     if let Some(error) = found.trouble {
                         gap.get_or_insert((*first, found.since, error));
@@ -98,7 +104,7 @@ pub(super) async fn run(
                 job.start(since);
                 job.wanted_from.get_or_insert(first);
             }
-            let result = judge(&job, pages);
+            let result = judge(&job, pages, splits.get(&job.share.id).copied().flatten());
             match (result, &gap) {
                 (Ok(step), None) if step.update.wanted_from.is_some() => {
                     waiting.extend(save_step(store, &job.share, &step, totals, out)?);
@@ -188,7 +194,11 @@ fn seconds_for(jobs: &[Job]) -> i32 {
         .saturating_mul(SECONDS_PER_QUESTION)
 }
 
-fn judge(job: &Job, mut pages: Vec<Vec<PriceFetch>>) -> Result<Collected, Trouble> {
+fn judge(
+    job: &Job,
+    mut pages: Vec<Vec<PriceFetch>>,
+    split: Option<Date>,
+) -> Result<Collected, Trouble> {
     let known = Known::from(job, &pages);
     let replace = replaces(job, &job.ranges, &pages)?;
     let (first, last) = job.whole;
@@ -234,7 +244,7 @@ fn judge(job: &Job, mut pages: Vec<Vec<PriceFetch>>) -> Result<Collected, Troubl
             wanted_from,
             fetches: pages.into_iter().flatten().collect(),
             replace,
-            rescaled_on: known.rescaled.then_some(last),
+            rescaled_on: split.or(known.rescaled.then_some(last)),
             other_closes: BTreeMap::new(),
             disputed: Vec::new(),
         },

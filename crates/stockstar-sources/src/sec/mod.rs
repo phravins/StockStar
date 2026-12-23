@@ -6,6 +6,7 @@
 
 mod client;
 mod companies;
+mod debt;
 mod facts;
 mod tags;
 

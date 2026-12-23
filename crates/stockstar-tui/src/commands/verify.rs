@@ -113,6 +113,7 @@ fn check(store: &Store, path: &Path, published: &Published, out: &mut impl Write
         let unit = match expected.metric.kind() {
             MetricKind::PerShare => Unit::One,
             _ if expected.metric == Metric::FaceValue => Unit::One,
+            kind if kind.is_count() => Unit::One,
             _ => published.unit,
         };
         let verdict = match found.map(|s| s.figure.value / unit.size()) {
@@ -123,7 +124,7 @@ fn check(store: &Store, path: &Path, published: &Published, out: &mut impl Write
         all_match &= verdict == "ok";
         writeln!(
             out,
-            "  {:<30} {:<23} {:>16}  {verdict}",
+            "  {:<36} {:<23} {:>16}  {verdict}",
             expected.metric.label(),
             expected.period,
             expected.published

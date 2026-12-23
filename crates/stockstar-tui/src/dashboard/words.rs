@@ -110,6 +110,20 @@ fn sales_of(score: &Score) -> &'static str {
     }
 }
 
+/// "a year over 4 years", from the two years that were compared.
+fn over(score: &Score) -> String {
+    let ends = score.figures.iter().map(|f| f.figure.period.end().year());
+    let years = match (ends.clone().max(), ends.min()) {
+        (Some(last), Some(first)) => last - first,
+        _ => 0,
+    };
+    match years {
+        0 => "a year".to_owned(),
+        1 => "in the latest year".to_owned(),
+        years => format!("a year over {years} years"),
+    }
+}
+
 fn remark(score: &Score) -> String {
     let value = match score.reading {
         Reading::Value(value) => value,
@@ -128,16 +142,19 @@ fn remark(score: &Score) -> String {
     match score.measure {
         Measure::RevenueGrowth => {
             let grew = if is_up { "grew" } else { "fell" };
-            format!(
-                "{} {grew} {only}{size}% in the latest year",
-                sales_of(score)
-            )
+            format!("{} {grew} {only}{size}% {}", sales_of(score), over(score))
         }
         Measure::ProfitGrowth => {
             let grew = if is_up { "grew" } else { "fell" };
-            format!("Profit {grew} {only}{size}% in the latest year")
+            format!("Profit {grew} {only}{size}% {}", over(score))
         }
         Measure::ReturnOnEquity => format!("Return on equity is {only}{}%", one_place(value)),
+        Measure::CashBehindProfit if !is_up => {
+            "More cash went out than came in over the years".to_owned()
+        }
+        Measure::CashBehindProfit => {
+            format!("The business brought in {only}{size}% of its profit as cash")
+        }
         Measure::LossYears => match value.is_zero() {
             true => format!("No loss in {} years", score.figures.len()),
             false => format!("A loss in {value} of {} years", score.figures.len()),
@@ -186,6 +203,9 @@ fn brief(score: &Score) -> String {
             Measure::PriceToBook => "no P/B".to_owned(),
             Measure::ProfitGrowth if score.points > 1 => "back to a profit".to_owned(),
             Measure::ProfitGrowth => "no profit".to_owned(),
+            Measure::CashBehindProfit if score.points > 1 => "cash without profit".to_owned(),
+            Measure::CashBehindProfit => "no cash came in".to_owned(),
+            Measure::DebtToEquity if score.points > 1 => "hardly any debt".to_owned(),
             _ => "no equity".to_owned(),
         };
     };
@@ -197,6 +217,7 @@ fn brief(score: &Score) -> String {
         },
         Measure::ProfitGrowth => format!("profit {}", signed(value)),
         Measure::ReturnOnEquity => format!("ROE {size}%"),
+        Measure::CashBehindProfit => format!("cash {size}% of profit"),
         Measure::LossYears => {
             let years = score.figures.len();
             match value.to_u32() {
@@ -256,7 +277,9 @@ mod tests {
                 factor(Factor::Risk, Measure::LargestFall, risk),
                 factor(Factor::Valuation, Measure::PriceToEarnings, price),
             ],
+            left_out: Vec::new(),
             checks: Vec::new(),
+            market_value: None,
         }
     }
 
@@ -301,7 +324,7 @@ mod tests {
     #[test]
     fn good_and_bad_scores_are_told_apart() {
         let mixed = assessment(5, 2, 3, 3);
-        assert_eq!(strengths(&mixed), ["Revenue grew 12.3% in the latest year"]);
+        assert_eq!(strengths(&mixed), ["Revenue grew 12.3% a year"]);
         assert_eq!(weak_points(&mixed), ["The price once fell by 12.3%"]);
     }
 
@@ -310,7 +333,7 @@ mod tests {
         let said = |measure, value| remark(&score(measure, value, 1));
         assert_eq!(
             said(Measure::ProfitGrowth, "-7.25"),
-            "Profit fell 7.3% in the latest year"
+            "Profit fell 7.3% a year"
         );
         assert_eq!(
             said(Measure::AboveAverage, "-2"),

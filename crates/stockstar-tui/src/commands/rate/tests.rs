@@ -31,7 +31,10 @@ fn file(store: &mut Store, basis: Basis, end: &str, figures: &[(Metric, i64)]) {
     let figure = |&(metric, value): &(Metric, i64)| Figure {
         metric,
         period: match metric {
-            Metric::Revenue | Metric::NetProfitOwners | Metric::BasicEps => year,
+            Metric::Revenue
+            | Metric::NetProfitOwners
+            | Metric::BasicEps
+            | Metric::CashFromOperations => year,
             _ => Period::Instant(day),
         },
         value: Decimal::from(value * if per_share(metric) { 1 } else { 10_000_000 }),
@@ -54,6 +57,7 @@ fn file(store: &mut Store, basis: Basis, end: &str, figures: &[(Metric, i64)]) {
             origin: DateOrigin::FileName,
         },
         accession: None,
+        form: None,
         source: SourceRecord {
             kind: SourceKind::NseFiling,
             file_name: format!("{basis}-{end}.xml"),
@@ -145,9 +149,10 @@ fn the_account_shows_every_value_with_its_file() {
     let mut store = store_with_results(500);
     trade(&mut store);
     let text = full(&store);
-    // 35% of 5, 25% of 14/3, 20% of 3 and 20% of 3.
+    // 35% of 14/3, 25% of 14/3, 20% of 3 and 20% of 3.
     for part in [
-        "★★★★☆  4.12 of 5",
+        "★★★★☆  4.00 of 5, from 10 of 11 measures",
+        "Cash behind the profit        left out       -   Year to 31 Mar 2026: Cash from",
         "Consolidated figures, Year to 31 Mar 2026, prices to 2026-12-22",
         "P/E                             20.00x       4",
         "Years with a loss               0 of 3       5",
@@ -161,6 +166,44 @@ fn the_account_shows_every_value_with_its_file() {
     let line = list(&store);
     let line = line.lines().nth(1).unwrap();
     assert!(line.contains("★★★★☆") && line.contains("STALE"), "{line}");
+    assert!(line.contains("10 of 11 measures; "), "{line}");
+}
+
+#[test]
+fn a_rating_from_all_measures_says_nothing_of_them() {
+    use Metric::*;
+    let mut store = Store::open_in_memory().unwrap();
+    let years = [
+        ("2024-03-31", 300, 300),
+        ("2025-03-31", 400, 500),
+        ("2026-03-31", 500, 640),
+    ];
+    for (end, profit, cash) in years {
+        let figures = [
+            (Revenue, 4000),
+            (NetProfitOwners, profit),
+            (CashFromOperations, cash),
+            (BasicEps, profit / 100),
+            (EquityOwners, 2300),
+            (TotalEquity, 2400),
+            (TotalLiabilities, 3600),
+            (TotalAssets, 6000),
+            (BorrowingsNonCurrent, 460),
+            (BorrowingsCurrent, 230),
+            (PaidUpEquity, 1000),
+            (FaceValue, 10),
+        ];
+        file(&mut store, Basis::Consolidated, end, &figures);
+    }
+    trade(&mut store);
+    let text = full(&store);
+    // 1,440 of cash for 1,200 of profit.
+    assert!(
+        text.contains("Cash behind the profit         120.00%       5"),
+        "{text}"
+    );
+    assert!(!text.contains("measures"), "{text}");
+    assert!(!list(&store).contains("measures"), "{text}");
 }
 
 #[test]

@@ -4,7 +4,7 @@
 //! others the closest of the 256 that nearly all of them know. With `NO_COLOR`
 //! set there are none, and bold or reversed text takes their place.
 
-use std::sync::LazyLock;
+use std::{ops::Range, sync::LazyLock};
 
 use ratatui::{
     layout::Alignment,
@@ -132,9 +132,13 @@ pub fn right<'a>(text: impl Into<Line<'a>>) -> Cell<'a> {
     Cell::from(text.into().alignment(Alignment::Right))
 }
 
+/// The columns of a line that belong to each key.
+pub type Places<'a> = Vec<(Range<u16>, &'a str)>;
+
 /// The keys at the bottom. When there is no room for all of them the last ones
-/// go, but never the very last, which says how to leave.
-pub fn keys<'a>(keys: &[(&'a str, &'a str)], width: u16) -> Line<'a> {
+/// go, but never the very last, which says how to leave. With the line come the
+/// columns that each key and its words take up.
+pub fn keys<'a>(keys: &[(&'a str, &'a str)], width: u16) -> (Line<'a>, Places<'a>) {
     let width = usize::from(width);
     let length = |keys: &[(&str, &str)], gap: usize| {
         let letters = keys.iter().map(|(key, what)| {
@@ -149,14 +153,22 @@ pub fn keys<'a>(keys: &[(&'a str, &'a str)], width: u16) -> Line<'a> {
         keys.remove(keys.len() - 2);
     }
     let mut line = Line::default();
+    let mut places = Vec::new();
     for (index, (key, what)) in keys.into_iter().enumerate() {
         if index > 0 {
             line.push_span(" ".repeat(gap));
         }
+        let start = columns(&line);
         line.push_span(Span::styled(key, page()));
         line.push_span(Span::styled(format!(" {what}"), quiet()));
+        places.push((start..columns(&line), key));
     }
-    line
+    (line, places)
+}
+
+/// How many columns a line takes up.
+pub fn columns(line: &Line) -> u16 {
+    u16::try_from(line.width()).unwrap_or(u16::MAX)
 }
 
 /// Ends a line that is too long with "…", so that nobody takes it for complete.
@@ -195,16 +207,14 @@ mod tests {
             ("d", "remove"),
             ("q", "quit"),
         ];
-        assert_eq!(
-            keys(&all, 80).to_string(),
-            "/ search   a add   d remove   q quit"
-        );
-        assert_eq!(
-            keys(&all, 33).to_string(),
-            "/ search  a add  d remove  q quit"
-        );
-        assert_eq!(keys(&all, 25).to_string(), "/ search  a add  q quit");
-        assert_eq!(keys(&all, 5).to_string(), "/ search  q quit");
+        let text = |width| keys(&all, width).0.to_string();
+        assert_eq!(text(80), "/ search   a add   d remove   q quit");
+        assert_eq!(text(33), "/ search  a add  d remove  q quit");
+        assert_eq!(text(25), "/ search  a add  q quit");
+        assert_eq!(text(5), "/ search  q quit");
+        // The mouse finds each key where it is shown.
+        let places = keys(&all, 25).1;
+        assert_eq!(places, [(0..8, "/"), (10..15, "a"), (17..23, "q")]);
     }
 
     #[test]

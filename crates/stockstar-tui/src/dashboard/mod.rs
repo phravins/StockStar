@@ -6,8 +6,10 @@
 
 mod charts;
 mod company;
+mod connect;
 mod filings;
 mod imports;
+mod mouse;
 mod overview;
 mod sources;
 #[cfg(test)]
@@ -25,19 +27,25 @@ use std::{
 use anyhow::{Context, Result};
 use charts::Charts;
 use company::Company;
+use connect::{Connect, Known, Wish};
 use imports::Imports;
 use jiff::Timestamp;
+use mouse::{Capture, Clicks, Spot, Spots};
 use ratatui::{
     DefaultTerminal, Frame,
-    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    crossterm::event::{
+        self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
+    },
     layout::{Constraint, Layout, Margin, Rect},
     style::Stylize,
     text::{Line, Span},
     widgets::{Block, Clear, Paragraph, TableState, Wrap},
 };
 use stockstar_core::{Basis, Listing, Market, ShareId};
+use stockstar_sources::upstox::{Token, TokenFile};
 use stockstar_store::{CompanySummary, Store};
-use theme::{Tone, keys};
+use theme::{Tone, columns, keys};
 use watchlist::{Picked, Watchlist};
 use worker::{News, Task, Worker};
 
@@ -53,6 +61,8 @@ const MESSAGE_STAYS: Duration = Duration::from_secs(5);
 const SMALLEST: (u16, u16) = (64, 18);
 /// How many lines of the messages are kept.
 const MESSAGES: usize = 500;
+/// How many lines of the messages the wheel moves at once.
+const WHEEL_LINES: usize = 3;
 
 const NOT_ADVICE: &str = "Stars come from fixed rules and are not investment advice.";
 
@@ -91,11 +101,18 @@ impl Screen {
 pub fn run(database: &Path, offline: bool) -> Result<()> {
     let store = Store::open(database)?;
     let mut app = App::new(store, Worker::start(database)?, Timestamp::now, offline)?;
+    app.known = match (Token::of_environment(), Token::of_user()) {
+        (Some(_), _) => Known::Set,
+        (None, Some(_)) => Known::Saved,
+        (None, None) => Known::None,
+    };
     if !offline {
         app.ask(Task::Lists)?;
     }
     let mut terminal = ratatui::try_init().context("cannot draw in this terminal")?;
+    let capture = Capture::start();
     let result = app.run(&mut terminal);
+    drop(capture);
     ratatui::restore();
     result
 }
@@ -113,6 +130,10 @@ struct App {
     filings: TableState,
     sources: TableState,
     imports: Imports,
+    /// The field for a token of Upstox, if it is open.
+    connect: Option<Connect>,
+    /// The token that is there already.
+    known: Known,
     /// The last thing to know, in the bottom line, and since when.
     message: Option<(Tone, String, Instant)>,
     /// What the worker was asked and has not finished.
@@ -126,6 +147,11 @@ struct App {
     log_open: Option<usize>,
     /// When the list is to be read again, because the worker stored something.
     refresh_at: Option<Instant>,
+    /// What the mouse can click on the screen as it was drawn last.
+    spots: Spots,
+    clicks: Clicks,
+    /// The chart that the pointer is being dragged along.
+    dragged: Option<Rect>,
     /// Fetch only what the user asks for.
     offline: bool,
     changed: bool,
@@ -147,6 +173,8 @@ impl App {
             filings: TableState::default(),
             sources: TableState::default(),
             imports: Imports::default(),
+            connect: None,
+            known: Known::None,
             message: None,
             asked: Vec::new(),
             doing: Vec::new(),
@@ -154,6 +182,9 @@ impl App {
             log: Vec::new(),
             log_open: None,
             refresh_at: None,
+            spots: Spots::default(),
+            clicks: Clicks::default(),
+            dragged: None,
             offline,
             changed: true,
             quit: false,
@@ -193,6 +224,7 @@ impl App {
                 match event::read()? {
                     // Windows also reports when a key is let go.
                     Event::Key(key) if key.kind != KeyEventKind::Release => self.press(key),
+                    Event::Mouse(mouse) => self.point(mouse),
                     Event::Resize(..) => self.changed = true,
                     _ => {}
                 }
@@ -305,6 +337,7 @@ impl App {
             Task::Import { files } if files.len() == 1 => "Reading the file".to_owned(),
             Task::Import { files } => format!("Reading {} files", files.len()),
             Task::Export { share } => format!("Writing the files of {}", self.name_of(share)),
+            Task::Connect(_) => "Asking Upstox whether it accepts the token".to_owned(),
         }
     }
 
@@ -320,6 +353,13 @@ impl App {
         };
         let (tone, text) = match (task, good) {
             (Task::Lists, _) => return,
+            (Task::Connect(_), _) => {
+                if self.known == Known::None {
+                    self.known = Known::Saved;
+                }
+                let text = "Accepted: Upstox is connected, and the token is saved";
+                (Tone::Good, text.to_owned())
+            }
             (Task::Fetch { shares, .. }, true) => {
                 let of = match &shares[..] {
                     [share] => format!(" of {}", self.name_of(share)),
@@ -361,6 +401,110 @@ impl App {
         }
     }
 
+    /// Acts on the mouse. Most terminals also tell each of its movements, and
+    /// those change nothing.
+    fn point(&mut self, mouse: MouseEvent) {
+        let result = match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => self.click(mouse.column, mouse.row),
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(chart) = self.dragged else {
+                    return;
+                };
+                self.point_at_day(mouse.column, chart);
+                Ok(())
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.dragged = None;
+                return;
+            }
+            MouseEventKind::ScrollUp => self.turn_wheel(KeyCode::Up),
+            MouseEventKind::ScrollDown => self.turn_wheel(KeyCode::Down),
+            _ => return,
+        };
+        self.changed = true;
+        if let Err(error) = result {
+            self.say(Tone::Bad, format!("{error:#}"));
+        }
+    }
+
+    fn click(&mut self, column: u16, row: u16) -> Result<()> {
+        self.dragged = None;
+        let Some((area, spot)) = self.spots.at(column, row) else {
+            return Ok(());
+        };
+        match spot {
+            Spot::Screen(screen) => {
+                self.log_open = None;
+                self.stop_typing();
+                self.go(screen)?;
+            }
+            Spot::Key(key) => self.act_on(key)?,
+            Spot::Search => self.list.typing = true,
+            Spot::Folder if self.imports.typing.is_none() => {
+                self.act_on(KeyCode::Char('f'))?;
+            }
+            Spot::Row(row) => {
+                self.stop_typing();
+                match self.screen {
+                    Screen::Filings => self.filings.select(Some(row)),
+                    Screen::Sources => self.sources.select(Some(row)),
+                    Screen::Import => self.imports.pick_row(row),
+                    _ => self.list.pick_row(row),
+                }
+                let has_more = matches!(self.screen, Screen::Watchlist | Screen::Import);
+                if self.clicks.is_double(self.screen, row) && has_more {
+                    self.act_on(KeyCode::Enter)?;
+                }
+            }
+            Spot::Chart => {
+                self.dragged = Some(area);
+                self.point_at_day(column, area);
+            }
+            Spot::Folder | Spot::Cover => {}
+        }
+        Ok(())
+    }
+
+    /// The keys are for the lists again. What was searched for stays.
+    fn stop_typing(&mut self) {
+        self.list.typing = false;
+        self.imports.typing = None;
+        self.connect = None;
+    }
+
+    fn point_at_day(&mut self, column: u16, chart: Rect) {
+        if let Some(company) = &self.company
+            && self.screen == Screen::Charts
+        {
+            self.charts.point_at(column, chart, company);
+        }
+    }
+
+    /// Moves in a list or in the messages. On a chart, up is back in time.
+    fn turn_wheel(&mut self, key: KeyCode) -> Result<()> {
+        if self.log_open.is_some() {
+            for _ in 0..WHEEL_LINES {
+                self.act_on(key)?;
+            }
+            return Ok(());
+        }
+        if self.connect.is_some() {
+            return Ok(());
+        }
+        match (self.screen, key) {
+            (Screen::Watchlist, _) => self.list.step(key),
+            // Here the keys go to another company, which nobody expects of it.
+            (Screen::Overview, _) => {}
+            (Screen::Charts, KeyCode::Up) => self.act_on_company(KeyCode::Left)?,
+            (Screen::Charts, _) => self.act_on_company(KeyCode::Right)?,
+            (Screen::Filings | Screen::Sources, _) => self.act_on_company(key)?,
+            (Screen::Import, _) => {
+                self.imports.act_on(key);
+            }
+        }
+        Ok(())
+    }
+
     fn act_on(&mut self, key: KeyCode) -> Result<()> {
         if let Some(back) = self.log_open {
             match key {
@@ -372,6 +516,10 @@ impl App {
             }
             return Ok(());
         }
+        if let Some(connect) = &mut self.connect {
+            let wish = connect.act_on(key);
+            return self.fulfil(wish);
+        }
         if self.screen == Screen::Watchlist && self.list.typing {
             return self.type_search(key);
         }
@@ -381,6 +529,7 @@ impl App {
         match key {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('l') => self.log_open = Some(0),
+            KeyCode::Char('u') => self.connect = Some(Connect::default()),
             KeyCode::Char(digit @ '1'..='6') => {
                 self.go(Screen::Watchlist.step(digit as usize - '1' as usize))?;
             }
@@ -399,6 +548,33 @@ impl App {
                 }
                 _ => self.act_on_company(key)?,
             },
+        }
+        Ok(())
+    }
+
+    fn fulfil(&mut self, wish: Wish) -> Result<()> {
+        match wish {
+            Wish::Nothing => {}
+            Wish::Close => self.connect = None,
+            Wish::OpenPage => {
+                let page = ("Upstox".to_owned(), connect::PAGE.to_owned());
+                self.worker.open(vec![page]);
+            }
+            Wish::Try(token) => {
+                self.connect = None;
+                self.message = None;
+                self.ask(Task::Connect(token))?;
+            }
+            Wish::Forget => {
+                self.connect = None;
+                if self.known == Known::Saved {
+                    if let Some(file) = TokenFile::of_user() {
+                        file.remove().context("cannot remove the saved token")?;
+                    }
+                    self.known = Known::None;
+                    self.say(Tone::Neutral, "The saved token is removed");
+                }
+            }
         }
         Ok(())
     }
@@ -573,6 +749,7 @@ impl App {
 
     fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.spots.clear();
         frame.render_widget(Block::new().style(theme::page()), area);
         if area.width < SMALLEST.0 || area.height < SMALLEST.1 {
             let text = format!(
@@ -590,31 +767,44 @@ impl App {
             Layout::vertical([gap, line, gap, Constraint::Fill(1), line, line])
                 .areas(area.inner(Margin::new(side, 0)));
         self.draw_header(frame, header);
+        let spots = &mut self.spots;
         match self.screen {
-            Screen::Watchlist => self.list.draw(frame, body),
-            Screen::Import => self.imports.draw(frame, body),
+            Screen::Watchlist => self.list.draw(frame, body, spots),
+            Screen::Import => self.imports.draw(frame, body, spots),
             screen => match &self.company {
                 Some(company) => match screen {
                     Screen::Overview => overview::draw(frame, body, company),
-                    Screen::Charts => self.charts.draw(frame, body, company),
-                    Screen::Filings => filings::draw(frame, body, company, &mut self.filings),
-                    _ => sources::draw(frame, body, company, &mut self.sources),
+                    Screen::Charts => self.charts.draw(frame, body, company, spots),
+                    Screen::Filings => {
+                        filings::draw(frame, body, company, &mut self.filings, spots);
+                    }
+                    _ => sources::draw(frame, body, company, &mut self.sources, spots),
                 },
                 None => draw_nothing(frame, body),
             },
         }
-        frame.render_widget(
-            keys(self.keys(), hints.width.saturating_sub(1)),
-            indent(hints),
-        );
+        self.draw_keys(frame, indent(hints));
         let status = indent(status);
         frame.render_widget(theme::fit(self.status(), status.width), status);
+        if let Some(connect) = &self.connect {
+            self.spots.add(body, Spot::Cover);
+            connect.draw(frame, body, self.known);
+        }
         if let Some(back) = self.log_open {
+            self.spots.add(body, Spot::Cover);
             self.draw_log(frame, body, back);
         }
     }
 
-    fn draw_header(&self, frame: &mut Frame, area: Rect) {
+    fn draw_keys(&mut self, frame: &mut Frame, area: Rect) {
+        let (line, places) = keys(self.keys(), area.width);
+        frame.render_widget(line, area);
+        for (columns, name) in places {
+            self.spots.add_keys(columns, area, name);
+        }
+    }
+
+    fn draw_header(&mut self, frame: &mut Frame, area: Rect) {
         let gap = if area.width >= 92 { "   " } else { " " };
         let mut line = Line::default();
         // Without it the names of all screens still fit into a narrow window.
@@ -626,12 +816,20 @@ impl App {
                 line.push_span(gap);
             }
             let number = format!("{} ", index + 1);
+            let start = columns(&line);
             if *screen == self.screen {
                 line.push_span(Span::styled(number, theme::blue()).bold());
                 line.push_span(Span::from(*name).bold().underlined());
             } else {
                 line.push_span(Span::styled(format!("{number}{name}"), theme::quiet()));
             }
+            let name = Rect {
+                x: area.x + start,
+                width: columns(&line) - start,
+                ..area
+            };
+            self.spots
+                .add(name.intersection(area), Spot::Screen(*screen));
         }
         frame.render_widget(line, area);
     }
@@ -639,6 +837,19 @@ impl App {
     fn keys(&self) -> &'static [(&'static str, &'static str)] {
         match self.screen {
             _ if self.log_open.is_some() => &[("↑↓", "scroll"), ("Esc", "close")],
+            _ if self.connect.is_some() => match self.known {
+                Known::Saved => &[
+                    ("Enter", "try and save"),
+                    ("Tab", "open the page"),
+                    ("Del", "remove the saved one"),
+                    ("Esc", "close"),
+                ],
+                _ => &[
+                    ("Enter", "try and save"),
+                    ("Tab", "open the page"),
+                    ("Esc", "close"),
+                ],
+            },
             Screen::Watchlist if self.list.typing => &[
                 ("↑↓", "move"),
                 ("Enter", "open or add"),
@@ -650,7 +861,8 @@ impl App {
                 ("Enter", "open"),
                 ("a", "add"),
                 ("d", "remove"),
-                ("r", "fetch prices"),
+                ("r", "fetch"),
+                ("u", "connect Upstox"),
                 ("l", "messages"),
                 ("q", "quit"),
             ],

@@ -2530,6 +2530,7 @@ dependencies = [
 name = "stockstar-sources"
 version = "0.3.0"
 dependencies = [
+ "directories",
  "flate2",
  "governor",
  "jiff",

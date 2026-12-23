@@ -2,7 +2,8 @@
 //!
 //! The data has to pass the checks first, and every input has to be known.
 //! When something is missing the answer is "no rating" with the reasons, never
-//! a guess. Each score carries the figures and prices it was worked out from.
+//! a guess. Only a few measures may be left out, and they are named. Each score
+//! carries the figures and prices it was worked out from.
 //!
 //! The weights and steps are starting choices that still need testing on past
 //! data.
@@ -11,12 +12,13 @@ mod checks;
 mod facts;
 mod measure;
 mod rules;
+mod shares;
 #[cfg(test)]
 mod tests;
 
 pub use checks::{Check, CheckKind, CheckState};
 use facts::Facts;
-pub use facts::{Evidence, YEARS, since_last_jump};
+pub use facts::{Evidence, UsShare, YEARS, since_last_jump};
 use jiff::civil::Date;
 pub use measure::{Measure, Reading, Unit};
 pub use rules::Factor;
@@ -37,7 +39,28 @@ pub struct Assessment {
     /// The day of the latest price that was used.
     pub price_day: Option<Date>,
     pub factors: Vec<FactorScore>,
+    /// Measures that the filings do not state. The rating does without them.
+    pub left_out: Vec<LeftOut>,
     pub checks: Vec<Check>,
+    /// What all shares cost at the last close, in the currency of the prices, if
+    /// the number of shares has passed its check.
+    pub market_value: Option<Decimal>,
+}
+
+impl Assessment {
+    /// How many measures count, and how many there are for such a company.
+    pub fn measures(&self) -> (usize, usize) {
+        let used = self.factors.iter().map(|factor| factor.scores.len()).sum();
+        (used, used + self.left_out.len())
+    }
+}
+
+/// A measure that a rating does without.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub factor: Factor,
+    pub measure: Measure,
+    pub because: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +80,7 @@ pub enum Verdict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FactorScore {
     pub factor: Factor,
-    /// The average over the measures, or `None` when one of them is missing.
+    /// The average over the measures, or `None` when a needed one is missing.
     pub points: Option<Decimal>,
     pub scores: Vec<Score>,
 }
@@ -77,17 +100,34 @@ pub fn assess(evidence: &Evidence) -> Assessment {
     let facts = Facts::gather(evidence);
     let mut reasons = Vec::new();
     let mut factors = Vec::new();
-    for (factor, rules) in rulebook(evidence.kind) {
+    let mut left_out = Vec::new();
+    let rules = match rulebook(evidence.kind) {
+        Ok(rules) => &rules[..],
+        Err(reason) => {
+            reasons.push(reason.to_owned());
+            &[]
+        }
+    };
+    for (factor, rules) in rules {
         let mut scores = Vec::new();
+        let mut complete = true;
         for (measure, steps) in *rules {
             match facts.score(*measure, *steps) {
                 Ok(score) => scores.push(score),
-                // Several measures can lack the same figure.
-                Err(reason) if reasons.contains(&reason) => {}
-                Err(reason) => reasons.push(reason),
+                Err(because) if measure.may_be_missing() => left_out.push(LeftOut {
+                    factor: *factor,
+                    measure: *measure,
+                    because,
+                }),
+                Err(reason) => {
+                    complete = false;
+                    // Several measures can lack the same figure.
+                    if !reasons.contains(&reason) {
+                        reasons.push(reason);
+                    }
+                }
             }
         }
-        let complete = scores.len() == rules.len();
         factors.push(FactorScore {
             factor: *factor,
             points: complete.then(|| average(&scores)),
@@ -95,11 +135,15 @@ pub fn assess(evidence: &Evidence) -> Assessment {
         });
     }
 
+    // What stops the rating already is not named a second time.
+    left_out.retain(|left: &LeftOut| !reasons.contains(&left.because));
+
     let used = factors.iter().flat_map(|f| &f.scores);
     let used: Vec<&StoredFigure> = used.flat_map(|score| &score.figures).collect();
     let checks = checks::run(&facts, &used);
-    for check in &checks {
-        if check.state == CheckState::Failed {
+    for check in checks.iter().filter(|_| !factors.is_empty()) {
+        let is_named = reasons.iter().any(|reason| check.detail.contains(reason));
+        if check.state == CheckState::Failed && !is_named {
             reasons.push(format!("{}: {}", check.kind.label(), check.detail));
         }
     }
@@ -109,12 +153,22 @@ pub fn assess(evidence: &Evidence) -> Assessment {
         Some(points) => stars(points, facts.lost_money()),
         None => Verdict::NotRated { reasons },
     };
+    let shares_fit = checks
+        .iter()
+        .any(|check| check.kind == CheckKind::Shares && check.state == CheckState::Passed);
+    let market_value = facts
+        .last_bar()
+        .and_then(|last| facts.value_at(last.close))
+        .ok()
+        .filter(|_| shares_fit);
     Assessment {
         verdict,
         year: facts.years.first().copied(),
         price_day: facts.bars.last().map(|bar| bar.day),
         factors,
+        left_out,
         checks,
+        market_value: market_value.map(|amount| amount.value),
     }
 }
 

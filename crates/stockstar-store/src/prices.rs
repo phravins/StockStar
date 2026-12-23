@@ -198,10 +198,9 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
-        let rescaled_on = update
-            .rescaled_on
-            .map(|day| day.to_string())
-            .or(known.flatten());
+        // Older prices can come later, and with them an older split.
+        let found = update.rescaled_on.map(|day| day.to_string());
+        let rescaled_on = found.max(known.flatten());
         if update.replace {
             // The fetches and prices go with it.
             tx.execute(

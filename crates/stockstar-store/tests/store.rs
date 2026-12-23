@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use jiff::civil::Date;
 use stockstar_core::{
-    AccountingStandard, Basis, Currency, DailyBar, DateOrigin, EntityKind, Figure, FilingDate,
-    FilingRecord, HeldBar, HeldFact, IsinOrigin, Listing, Market, Metric, PriceFetch, ShareId,
-    SourceKind, SourceRecord, Venue,
+    AccountingStandard, Basis, Currency, DailyBar, DateOrigin, EntityKind, EuroRate, Figure,
+    FilingDate, FilingRecord, HeldBar, HeldFact, IsinOrigin, Listing, Market, Metric, PriceFetch,
+    RateFetch, ShareId, SourceKind, SourceRecord, Venue,
 };
 use stockstar_store::{PriceUpdate, Saved, Store, StoreError};
 
@@ -41,6 +41,7 @@ fn filing(file: &str, period: &str, filed: &str, figures: &[(Metric, &str, &str)
             origin: DateOrigin::User,
         },
         accession: None,
+        form: None,
         source: SourceRecord {
             kind: SourceKind::NseFiling,
             file_name: file.into(),
@@ -435,6 +436,8 @@ fn the_day_of_a_new_scale_is_kept() {
     assert_eq!(save(false, None), first);
     assert_eq!(save(true, None), first);
     assert_eq!(save(true, Some("2025-05-05")), Some("2025-05-05".into()));
+    // Older prices can bring an older split with them.
+    assert_eq!(save(false, Some("2024-02-02")), Some("2025-05-05".into()));
 }
 
 #[test]
@@ -716,6 +719,11 @@ fn one_file_can_hold_all_filings_of_a_company() {
         known(Some("2024-12-31")),
         [pair("90", "0-24-1"), pair("9", "0-24-1")]
     );
+    // The first value for 2023 was another one.
+    let figures = store.figures(&company, Basis::Consolidated, None).unwrap();
+    let before: Vec<_> = figures.iter().map(|stored| stored.before).collect();
+    let earlier = |value: &str| Some(value.parse().unwrap());
+    assert_eq!(before, [earlier("100"), None, earlier("90"), None]);
     let versions: Vec<u32> = store
         .filings(&company)
         .unwrap()
@@ -757,6 +765,68 @@ fn a_symbol_can_be_used_in_two_countries() {
     let found = store.search_listings("exmpl", 10).unwrap();
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].id, share(COMPANY));
+}
+
+#[test]
+fn the_form_of_the_last_yearly_results_is_known() {
+    let mut store = Store::open_in_memory().unwrap();
+    let filing = |number: &str, form: &str, audited: bool, period: &str, filed: &str| {
+        let figures = [(Metric::Revenue, period, "100")];
+        let mut filing = sec_filing(number, period, filed, &figures);
+        filing.form = Some(form.to_owned());
+        filing.audited = Some(audited);
+        filing
+    };
+    let filings = [
+        filing("0-1", "20-F", true, "2023-01-01..2023-12-31", "2024-04-01"),
+        filing(
+            "0-2",
+            "10-K/A",
+            true,
+            "2024-01-01..2024-12-31",
+            "2025-02-01",
+        ),
+        filing("0-3", "10-Q", false, "2025-01-01..2025-03-31", "2025-05-01"),
+    ];
+    store.replace_filings(&filings, None).unwrap();
+    let company = store.companies().unwrap().remove(0);
+    assert_eq!(company.yearly_form.as_deref(), Some("10-K"));
+    let forms = store.filings(&company.share).unwrap().into_iter();
+    let forms: Vec<_> = forms.filter_map(|filing| filing.form).collect();
+    assert_eq!(forms, ["10-Q", "10-K/A", "20-F"]);
+}
+
+#[test]
+fn a_dollar_has_the_rate_of_the_last_day() {
+    let mut store = Store::open_in_memory().unwrap();
+    let rates = |day: &str, rates: &[(&str, &str)]| RateFetch {
+        rates: rates
+            .iter()
+            .map(|(currency, per_euro)| EuroRate {
+                currency: currency.parse().unwrap(),
+                per_euro: per_euro.parse().unwrap(),
+                day: date(day),
+            })
+            .collect(),
+        sha256: "ab".into(),
+        fetched_at: LISTED.parse().unwrap(),
+    };
+    let yen = |store: &Store| store.dollar_rate("JPY".parse().unwrap()).unwrap();
+    assert_eq!(yen(&store), None);
+    let days = [
+        rates("2026-12-22", &[("USD", "1.25"), ("JPY", "200")]),
+        rates("2026-12-21", &[("USD", "1.25"), ("JPY", "100")]),
+    ];
+    for fetch in &days {
+        store.save_rates(fetch).unwrap();
+        store.save_rates(fetch).unwrap();
+    }
+    let rate = yen(&store).unwrap();
+    assert_eq!(
+        (rate.per_dollar.to_string(), rate.day),
+        ("160".into(), date("2026-12-22"))
+    );
+    assert_eq!(store.dollar_rate("TWD".parse().unwrap()).unwrap(), None);
 }
 
 /// Results that were imported with an earlier version of the program stay.

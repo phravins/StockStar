@@ -1,5 +1,7 @@
 //! One made-up company, changed a little in each test.
 
+mod united_states;
+
 use jiff::{
     ToSpan,
     civil::{Date, Weekday},
@@ -41,7 +43,7 @@ struct Case {
 
 impl Case {
     /// A growing company with some debt. Amounts are in crore.
-    fn company() -> Self {
+    pub(super) fn company() -> Self {
         use Metric::*;
         let mut case = Self {
             kind: EntityKind::General,
@@ -61,6 +63,9 @@ impl Case {
         };
         for (year, profit) in YEARS.iter().zip(["460", "400", "300", "250", "200"]) {
             case.set(NetProfitOwners, year, profit);
+        }
+        for (year, cash) in YEARS.iter().zip(["506", "440", "330", "275", "220"]) {
+            case.set(CashFromOperations, year, cash);
         }
         case.set(Revenue, LATEST, "4600");
         case.set(Revenue, PREVIOUS, "4000");
@@ -134,6 +139,7 @@ impl Case {
                 currency: Currency::INR,
                 tag: "SomeTag".into(),
             },
+            before: None,
             standard: AccountingStandard::IndAs,
             audited: Some(true),
             filed: FilingDate {
@@ -168,6 +174,7 @@ impl Case {
             prices_to: self.prices_to,
             rescaled_on: self.rescaled_on,
             today: self.today,
+            us: None,
         })
     }
 
@@ -235,8 +242,10 @@ fn a_company_is_rated_from_its_figures() {
     let assessment = Case::company().assess();
     let expected = [
         (RevenueGrowth, "15", 5),
-        (ProfitGrowth, "15", 4),
+        // From 200 to 460 in four years.
+        (ProfitGrowth, "23.15", 5),
         (ReturnOnEquity, "20", 5),
+        (CashBehindProfit, "110", 4),
         (LossYears, "0", 5),
         (DebtToEquity, "0.3", 4),
         (LargestFall, "30", 4),
@@ -251,7 +260,7 @@ fn a_company_is_rated_from_its_figures() {
     for (found, expected) in found.iter().zip(expected) {
         assert_eq!((found.0, found.1.as_str(), found.2), expected);
     }
-    // 35% of 14/3, 25% of 13/3, 20% of 5/2 and 20% of 7/2.
+    // 35% of 19/4, 25% of 13/3, 20% of 5/2 and 20% of 7/2.
     let Verdict::Rated {
         stars,
         points,
@@ -262,10 +271,17 @@ fn a_company_is_rated_from_its_figures() {
     };
     assert_eq!(
         (stars, points.round_dp(4).to_string(), capped),
-        (4, "3.9167".into(), false)
+        (4, "3.9458".into(), false)
     );
     assert_eq!(assessment.year, Some(LATEST.parse().unwrap()));
     assert_eq!(assessment.price_day, Some(date("2026-12-22")));
+    assert_eq!(
+        (assessment.measures(), assessment.left_out.len()),
+        ((11, 11), 0)
+    );
+    // A hundred crore shares at 110 rupees.
+    let crore = assessment.market_value.unwrap() / Decimal::from(10_000_000);
+    assert_eq!(crore.normalize().to_string(), "11000");
     let stopped = |c: &&Check| !matches!(c.state, CheckState::Passed | CheckState::NotChecked);
     assert_eq!(assessment.checks.iter().find(stopped), None);
 }
@@ -333,7 +349,7 @@ fn a_loss_in_the_latest_year_caps_the_stars() {
 #[test]
 fn growth_from_a_loss_follows_a_fixed_rule() {
     let mut case = Case::company();
-    case.set(Metric::NetProfitOwners, PREVIOUS, "-400");
+    case.set(Metric::NetProfitOwners, YEARS[4], "-400");
     let score = case.score(Measure::ProfitGrowth);
     assert_eq!(
         (score.points, value(&score).contains("back to a profit")),
@@ -345,6 +361,126 @@ fn growth_from_a_loss_follows_a_fixed_rule() {
         (score.points, value(&score).contains("either year")),
         (1, true)
     );
+    case.set(Metric::NetProfitOwners, YEARS[4], "400");
+    let score = case.score(Measure::ProfitGrowth);
+    assert_eq!((score.points, value(&score).contains("is gone")), (1, true));
+}
+
+/// One good year after a bad one is no growth when the years before it are
+/// known.
+#[test]
+fn growth_counts_all_years_in_a_row() {
+    let mut case = Case::company();
+    for (year, revenue) in YEARS.iter().zip(["4600", "3000", "4000", "4100", "4600"]) {
+        case.set(Metric::Revenue, year, revenue);
+    }
+    let score = case.score(Measure::RevenueGrowth);
+    assert_eq!((value(&score).as_str(), score.points), ("0", 2));
+    let years: Vec<_> = score
+        .figures
+        .iter()
+        .map(|f| f.figure.period.end())
+        .collect();
+    assert_eq!(years, [date("2026-03-31"), date("2022-03-31")]);
+
+    // A year that is missing in between ends the row.
+    case.drop(Metric::Revenue, YEARS[2]);
+    assert_eq!(value(&case.score(Measure::RevenueGrowth)), "53.33");
+}
+
+#[test]
+fn growth_stops_where_the_business_was_another_one() {
+    let mut case = Case::company();
+    for (year, revenue) in YEARS.iter().zip(["1210", "1100", "1000", "9000", "9000"]) {
+        case.set(Metric::Revenue, year, revenue);
+    }
+    let crore = |raw: i64| Decimal::from(raw * 10_000_000);
+    let of = |f: &&mut StoredFigure, year: &str| {
+        f.figure.metric == Metric::Revenue && f.figure.period == year.parse().unwrap()
+    };
+    // The filing before gave the third year with a part that was sold since.
+    let third = case.figures.iter_mut().find(|f| of(f, YEARS[2])).unwrap();
+    third.before = Some(crore(9500));
+    assert_eq!(value(&case.score(Measure::RevenueGrowth)), "10");
+    // Without that hint the years look like one row.
+    let third = case.figures.iter_mut().find(|f| of(f, YEARS[2])).unwrap();
+    third.before = Some(crore(1010));
+    assert!(value(&case.score(Measure::RevenueGrowth)).starts_with("-39"));
+}
+
+#[test]
+fn profit_has_to_arrive_as_cash() {
+    let mut case = Case::company();
+    for (cash, points) in [("100", 1), ("161", 2), ("260", 3), ("400", 5)] {
+        for year in YEARS {
+            case.set(Metric::CashFromOperations, year, cash);
+        }
+        assert_eq!(
+            case.score(Measure::CashBehindProfit).points,
+            points,
+            "{cash}"
+        );
+    }
+    // The two oldest years may lack it.
+    case.drop(Metric::CashFromOperations, YEARS[3]);
+    assert_eq!(case.score(Measure::CashBehindProfit).figures.len(), 6);
+    // Losses give no share of a profit.
+    for year in YEARS {
+        case.set(Metric::NetProfitOwners, year, "-10");
+    }
+    let score = case.score(Measure::CashBehindProfit);
+    assert_eq!(
+        (score.points, value(&score).contains("no profit")),
+        (3, true)
+    );
+}
+
+#[test]
+fn a_measure_that_may_be_missing_is_named() {
+    let mut case = Case::company();
+    case.drop(Metric::CashFromOperations, PREVIOUS);
+    case.drop(Metric::BorrowingsCurrent, YEAR_END);
+    let assessment = case.assess();
+    let left_out: Vec<_> = assessment.left_out.iter().map(|l| l.measure).collect();
+    assert_eq!(left_out, [Measure::CashBehindProfit, Measure::DebtToEquity]);
+    assert_eq!(assessment.measures(), (9, 11));
+    assert!(
+        assessment.left_out[1]
+            .because
+            .contains("Borrowings, current is not stored")
+    );
+    // The part is the average of the measures that are there.
+    assert_eq!(assessment.factors[0].points, Some(Decimal::from(5)));
+    assert_eq!(case.stars(), 4);
+}
+
+#[test]
+fn little_debt_shows_in_all_that_is_owed() {
+    let mut case = Case::company();
+    case.drop(Metric::BorrowingsCurrent, YEAR_END);
+    case.set(Metric::TotalLiabilities, YEAR_END, "500");
+    case.set(Metric::TotalAssets, YEAR_END, "2900");
+    let score = case.score(Measure::DebtToEquity);
+    assert_eq!(
+        (score.points, value(&score).contains("less than")),
+        (5, true)
+    );
+    // One figure for all borrowings comes before the two parts.
+    case.set(Metric::Borrowings, YEAR_END, "230");
+    assert_eq!(value(&case.score(Measure::DebtToEquity)), "0.1");
+}
+
+#[test]
+fn trusts_and_funds_get_no_stars() {
+    for (kind, word) in [
+        (EntityKind::Reit, "Property trusts"),
+        (EntityKind::Fund, "Funds and shell companies"),
+    ] {
+        let mut case = Case::company();
+        case.kind = kind;
+        assert!(case.refusal().starts_with(word));
+        assert!(case.assess().factors.is_empty());
+    }
 }
 
 #[test]
@@ -368,8 +504,6 @@ fn each_missing_figure_stops_the_rating() {
         (Revenue, LATEST),
         (Revenue, PREVIOUS),
         (EquityOwners, YEAR_END),
-        (BorrowingsNonCurrent, YEAR_END),
-        (BorrowingsCurrent, YEAR_END),
         (TotalAssets, YEAR_END),
         (FaceValue, QUARTER_END),
         (BasicEps, LATEST),
@@ -471,11 +605,14 @@ fn bad_loans_that_cannot_be_right_are_not_scored() {
         let mut case = Case::bank();
         case.set(Metric::GrossBadLoans, YEAR_END, gross);
         case.set(Metric::NetBadLoans, YEAR_END, net);
-        assert!(case.refusal().contains("NPA amounts cannot be right"));
+        let left_out = case.assess().left_out;
+        assert!(left_out[0].because.contains("NPA amounts cannot be right"));
+        assert_eq!(case.stars(), 4);
     }
     let mut case = Case::bank();
     case.drop(Metric::NetBadLoans, YEAR_END);
-    assert!(case.refusal().contains("Net NPA is not stored"));
+    let left_out = case.assess().left_out;
+    assert!(left_out[0].because.contains("Net NPA is not stored"));
 }
 
 #[test]

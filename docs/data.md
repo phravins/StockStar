@@ -16,6 +16,7 @@
 | Results in India | The files (XBRL) that companies send to NSE and BSE | You download them, then `stockstar import` |
 | Prices in the United States | [post-no-preference/stocks](https://www.dolthub.com/repositories/post-no-preference/stocks), an open database on DoltHub | `stockstar fetch` |
 | Results in the United States | The [open data](https://www.sec.gov/search-filings/edgar-application-programming-interfaces) of the SEC, the market regulator | `stockstar fetch` |
+| Exchange rates | The [reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html) of the European Central Bank | With the results that need them |
 
 None of them needs an account or an API key. NSE and BSE forbid programs to collect data from
 their websites, so StockStar does not do that.
@@ -73,11 +74,16 @@ filings. To check a company yourself, use [`stockstar verify`](commands.md#verif
 ### Results from the SEC
 
 They are exactly as the companies filed them. Each figure keeps its filing, filing date,
-currency and accounting standard (US GAAP or IFRS). Amounts are never converted.
+currency and accounting standard (US GAAP or IFRS). Amounts are never converted. Only for P/E and
+P/B of a company that keeps its books in another currency, the price is converted with the
+official rate, and the rating names the rate and its day.
 
 - Revenue, profit, earnings per share or total assets of Microsoft, Nvidia, Walmart,
   JPMorgan, Coca-Cola and Toyota were compared with their published results for the last
   full year available. All of them agreed.
+- In December 2026 every yearly figure behind the stars of Apple, Microsoft, Walmart, JPMorgan and
+  Alibaba, and the results of SAP, were compared with their announcements and annual reports for
+  the latest year. All that these print agreed, the borrowings added up from their parts included.
 - A check for contradictions over 71 large companies and 9,951 of their periods found
   some revenue totals smaller than one of their parts. Such totals are now held back.
 - Many foreign companies send a yearly report only, and the newest one is often missing
@@ -85,6 +91,11 @@ currency and accounting standard (US GAAP or IFRS). Amounts are never converted.
   for example. StockStar then names the report that is missing.
 - A figure that a company files in an unusual way is left out, such as the revenue of
   Novartis.
+- Debt is filed in many ways. It is used only when one total or all of its parts are there. A
+  missing part counts as unknown, never as zero.
+- When a filing states the profit without saying whether minority owners have a part of it, it
+  counts as the profit of the shareholders only if it gives the filed earnings per share to
+  within 1%.
 - About 200 of the shares have no results, mostly new listings, funds, trusts and banks
   that do not file with the SEC. A few more file nothing that is in the open data, such
   as ICICI Bank.
@@ -97,7 +108,8 @@ currency and accounting standard (US GAAP or IFRS). Amounts are never converted.
 - Symbols are given to other companies again: until January 2022 `META` was a small fund. So
   prices from before a pause of more than 30 days are held back.
 - There is no second open source to compare the prices with, so they are less certain than
-  those in India.
+  those in India. Once a year companies file what the shares of the public are worth. A rating
+  needs a price that fits it.
 - The database is slow: five years of prices of up to ten shares take about five minutes, and
   longer when it is busy. They are stored in steps, the newest first. If some days do not
   come, StockStar says so and goes on from there the next time you run `fetch`.
@@ -107,7 +119,10 @@ World indices are left out, because the open values differ from the official clo
 ## Known gaps
 
 - Companies that are listed neither in India nor in the United States are not covered yet.
-- Companies in the United States are not rated yet.
+- About half of the companies in the United States have no stars, and StockStar
+  [says why](analysis.md#companies-in-the-united-states).
+- Results of companies in India have to be downloaded by hand. Upstox offers them for a free
+  token, but its numbers still have to be compared with published ones before they are used.
 - Results of insurers in India cannot be imported.
 - A bonus issued after the latest stored results, but before the first fetch, cannot be
   seen in the prices. P/E and P/B are then too low until the next results are imported.
@@ -133,3 +148,5 @@ that the price history is open to all. Opening an account settles the question.
 you name the source and keep the licence.
 
 **Results from the SEC** are public information.
+
+**Exchange rates** of the European Central Bank are free to use if you name the source.

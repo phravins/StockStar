@@ -12,6 +12,7 @@ use std::{
 use anyhow::{Context, Result};
 use jiff::Timestamp;
 use stockstar_core::{Market, clean_text};
+use stockstar_sources::upstox::{Token, TokenFile, Upstox};
 use stockstar_store::Store;
 
 use crate::{
@@ -43,6 +44,8 @@ pub enum Task {
     Export {
         share: String,
     },
+    /// Try a token of Upstox, and save it when it is accepted.
+    Connect(Token),
 }
 
 /// What became of one file.
@@ -178,6 +181,17 @@ fn work(store: &mut Store, task: &Task, tell: &Sender<News>) -> Result<Outcome> 
                 offline: true,
             };
             wait(export::run(store, None, args, now, &mut out))
+        }
+        Task::Connect(token) => {
+            let upstox = Upstox::new()?.with_token(Some(token.clone()));
+            wait(async {
+                upstox.try_token().await?;
+                Ok(Outcome::Good)
+            })?;
+            let file = TokenFile::of_user().context("cannot find your data folder")?;
+            let saved = file.write(token);
+            saved.context("Upstox accepts the token, but it cannot be saved")?;
+            Ok(Outcome::Good)
         }
         Task::Import { files } => {
             let mut outcome = Outcome::Good;

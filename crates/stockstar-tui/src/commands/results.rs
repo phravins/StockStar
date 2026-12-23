@@ -8,11 +8,14 @@ use std::{
 
 use anyhow::Result;
 use jiff::{Timestamp, ToSpan, civil::Date};
-use stockstar_core::{Listing, Market, to_india_time};
-use stockstar_sources::sec::{Filed, Sec, SecError};
+use stockstar_core::{Basis, Listing, Market, to_india_time};
+use stockstar_sources::{
+    ecb::Ecb,
+    sec::{Filed, Sec, SecError},
+};
 use stockstar_store::{Store, StoredFiling};
 
-use super::shares::resolve;
+use super::{rate::foreign_currency, shares::resolve};
 use crate::Outcome;
 
 /// Three years in a row are the least that is rated.
@@ -69,6 +72,35 @@ pub async fn from_sec(
         out.flush()?;
     }
     Ok(outcome)
+}
+
+/// Whether any of these companies keeps its books in another currency than the
+/// one its shares are traded in.
+pub fn need_rates(store: &Store, shares: &[Listing]) -> Result<bool> {
+    let there = |share: &&Listing| share.id.market() == Market::UnitedStates;
+    for share in shares.iter().filter(there) {
+        if foreign_currency(&store.figures(&share.id, Basis::Consolidated, None)?).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Gets the exchange rates of the last day from the European Central Bank.
+pub async fn fetch_rates(store: &mut Store, ecb: &Ecb, out: &mut impl Write) -> Result<Outcome> {
+    match ecb.rates().await {
+        Ok(fetch) => {
+            store.save_rates(&fetch)?;
+            let day = fetch.rates.iter().map(|rate| rate.day).max();
+            let day = day.map_or(String::new(), |day| format!(" of {day}"));
+            writeln!(out, "Exchange rates{day} from the European Central Bank")?;
+            Ok(Outcome::Good)
+        }
+        Err(error) => {
+            writeln!(out, "no exchange rates: {error}")?;
+            Ok(Outcome::Problems)
+        }
+    }
 }
 
 pub fn needed(

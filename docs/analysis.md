@@ -49,9 +49,10 @@ for 2 points earns 1 point.
 
 | Measure | How it is worked out | 2 points | 3 | 4 | 5 |
 | --- | --- | --- | --- | --- | --- |
-| Revenue growth | Latest full year against the one before; banks: interest earned | 0% | 5% | 10% | 15% |
-| Profit growth | The same with the profit | 0% | 5% | 10% | 20% |
-| Return on equity | Profit of the year as a part of the equity at its end | 5% | 10% | 15% | 20% |
+| Revenue growth a year | From the oldest stored full year to the latest, three to five years; banks in India: interest earned | 0% | 5% | 10% | 15% |
+| Profit growth a year | The same with the profit | 0% | 5% | 10% | 20% |
+| Return on equity | Profit of the latest year as a part of the equity at its end | 5% | 10% | 15% | 20% |
+| Cash behind the profit | Cash from the business over the same years, as a part of the profit. Not for banks and other lenders, whose cash goes out as loans | 50% | 80% | 100% | 120% |
 
 **Losses and risk**; the third row depends on the kind of company:
 
@@ -87,6 +88,7 @@ owners. A few cases have a fixed result:
   that need its equity earn 1 point.
 - Growth from a loss has no percentage. Back to a profit earns 3 points, and no profit in
   either year 1 point.
+- Cash without a profit over the years earns 3 points, and neither of them 1 point.
 
 The steps are in
 [`rules.rs`](../crates/stockstar-core/src/rating/rules.rs).
@@ -98,7 +100,10 @@ The steps are in
 - The results of the latest quarter, for the current number of shares.
 - One year of daily prices. Up to five years are used.
 
-When a figure is missing, there is no rating, and the missing figure is named.
+When a figure is missing, there is no rating, and the missing figure is named. Three measures may
+be left out instead: debt to equity, net NPA, and cash behind the profit. The part is then the
+average of its other measures, and the rating says so, as in `9 of 11 measures`, with the reason.
+Two companies with different measures left out cannot be compared as closely.
 
 ## Reading the checks
 
@@ -108,11 +113,11 @@ should look, and a check that stops means no rating.
 | Check | What it stops or flags |
 | --- | --- |
 | Identity | Flags an ISIN that was typed in because the file does not state it |
-| Basis | Stops amounts that are not in rupees; flags years on different accounting standards. Standalone and consolidated are never mixed |
+| Basis | Stops amounts in a currency without an official exchange rate; flags years on different accounting standards. Standalone and consolidated are never mixed |
 | Balance sheet | Stops when assets differ from equity plus liabilities by more than rounding |
-| Four quarters | Flags quarters that do not add up to the year |
+| Four quarters | Flags quarters that do not add up to the year. Only in India: companies in the United States file no fourth quarter |
 | Revisions | Names restated filings; the latest version is used |
-| Number of shares | Stops when it does not fit the filed earnings per share, or when the shares were split or prices rescaled after the last results |
+| Number of shares | Stops when it does not fit the filed earnings per share, when the shares were split or prices rescaled after the last results, or when the price does not fit the filed value of the public's shares |
 | Splits and bonuses | Stops on a price jump that trading cannot explain within the two years compared; leaves out prices before an older one |
 | Freshness | Flags results that are due and days not fetched as STALE; stops when a full year is overdue or the last price is over 30 days old |
 
@@ -139,13 +144,33 @@ run [`stockstar verify`](commands.md#verify).
 
 ## Companies in the United States
 
-They have prices, results and all exports, but no stars yet, because the steps above were
-chosen for India. When you read their numbers:
+They are rated by the same rules, from what they file with the SEC. In a sample of 300 of them,
+chosen by lot in December 2026, 141 had what a rating needs. The others have no stars, for one of
+these reasons:
 
-- Amounts are in the currency of the filing, such as yen for Toyota, while the price is in US
-  dollars. So do not divide one by the other.
-- One share in the United States can stand for several shares of a foreign company.
+| No stars for | Why |
+| --- | --- |
+| Foreign companies such as SAP and Infosys | One share there can stand for several of their own shares, or for a part of one. The list of the exchange has to say how many. For Alibaba it does: eight |
+| Foreign companies whose newest report is missing, such as Toyota | It is not in the open data of the SEC yet |
+| Companies without revenue, mostly young drug makers | There is no growth to judge |
+| Companies with fewer than three years of results | Growth over so short a time says little |
+| Companies whose number of shares does not fit | Profit divided by shares has to give the filed earnings per share, and the count on the cover page has to be near the average. Otherwise P/E and P/B would be guesses |
+| Property trusts, funds and shell companies | Their profit does not show what they earn |
+
+When you read the numbers of the others:
+
+- Amounts are in the currency of the filing, such as yuan for Alibaba, and the price is in US
+  dollars. For P/E and P/B the price is converted with the official rate of the European Central
+  Bank, which the check **Basis** names.
 - Amounts per share are as filed. After a split, only later filings are on the new scale.
+- Debt to equity is left out for about every third company, because its filing does not state all
+  borrowings in a way that can be added up.
+- Banks are judged without their bad loans, which are not in the open data in one form.
+- P/B leaves out the equity of preferred shareholders when it is filed, but return on equity
+  counts it. For banks this makes a small difference.
+- Prices have no second source here. They are only compared with the value of the public's shares
+  that companies file once a year. A price jump is flagged and does not stop the rating, because
+  prices there have no daily limits.
 
 ## Working in Excel
 

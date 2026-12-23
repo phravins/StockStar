@@ -7,14 +7,31 @@ use super::{
     facts::{Facts, Found, fits},
     measure::percent,
 };
-use crate::{Currency, IsinOrigin, Metric, Period, PeriodLength, StoredFigure};
+use crate::{IsinOrigin, Market, Metric, Period, PeriodLength, StoredFigure, group_thousands};
 
 /// Results are due this long after a quarter, and after a financial year
 /// (SEBI listing rules, regulation 33).
 const QUARTER_DUE_DAYS: i32 = 45;
 const YEAR_DUE_DAYS: i32 = 60;
+/// The longest that the SEC gives to small companies, and to companies from
+/// other countries, which owe it no quarters.
+const US_YEAR_DUE_DAYS: i32 = 90;
+const US_FOREIGN_YEAR_DUE_DAYS: i32 = 122;
+/// Many companies there end their year on the same weekday, not the same date.
+const WEEKDAY_DAYS: i32 = 7;
+/// The form with the quarterly results. All others hold a year.
+const QUARTERLY_FORM: &str = "10-Q";
 /// An older last price no longer says what the company costs.
 const OLDEST_PRICE_DAYS: i32 = 30;
+/// The filed market value of the public's shares counts when it is not older.
+const OLDEST_FLOAT_DAYS: i32 = 700;
+/// What all shares cost, as a multiple of what the public's shares cost. Insiders
+/// can hold most of a company. Far outside of this, the price belongs to another
+/// kind of share than the count.
+const FLOAT_MULTIPLES: (Decimal, Decimal) = (
+    Decimal::from_parts(7, 0, 0, false, 1),
+    Decimal::from_parts(8, 0, 0, false, 0),
+);
 
 /// What the data was checked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +132,8 @@ fn identity(used: &[&StoredFigure]) -> Outcome {
         "the ISIN of the prices was looked up by the symbol in the filings"
     } else if any(IsinOrigin::Former) {
         "the share has a new ISIN since some of the filings, as after a split"
+    } else if any(IsinOrigin::Registrant) {
+        "the SEC lists the symbol of the prices for this company"
     } else {
         "every filing states the ISIN of the prices"
     };
@@ -128,12 +147,23 @@ fn basis(facts: &Facts, used: &[&StoredFigure]) -> Outcome {
     if used.is_empty() {
         return (NotChecked, "no figures are used".into());
     }
-    let other = used.iter().map(|f| f.figure.currency);
-    let other = listed(other.filter(|c| *c != Currency::INR));
-    if !other.is_empty() {
+    let books = facts.books();
+    let prices = facts.market().currency();
+    let amounts = used.iter().filter(|f| !f.figure.metric.kind().is_count());
+    let other = amounts.map(|f| f.figure.currency);
+    let other = listed(other.filter(|c| *c != books));
+    let rate = facts.rate();
+    // Without a price there is nothing to convert, and that is said elsewhere.
+    if !other.is_empty() || (rate.is_err() && facts.last_bar().is_ok()) {
+        let amounts = if other.is_empty() {
+            books.to_string()
+        } else {
+            other
+        };
+        let why = rate.err().map_or(String::new(), |why| format!(". {why}"));
         return (
             Failed,
-            format!("amounts are in {other}, but prices are in INR"),
+            format!("amounts are in {amounts}, but prices are in {prices}{why}"),
         );
     }
     let standards: Vec<_> = used.iter().map(|f| f.standard).collect();
@@ -144,10 +174,16 @@ fn basis(facts: &Facts, used: &[&StoredFigure]) -> Outcome {
             format!("the years follow different accounting standards: {standards}"),
         );
     }
-    (
-        Passed,
-        format!("all figures are {basis}, {}, INR", standards[0]),
-    )
+    let mut detail = format!("all figures are {basis}, {}, {books}", standards[0]);
+    if let Ok(Some(rate)) = rate {
+        detail += &format!(
+            "; the price is converted at {} {books} for a dollar, the rate of the European \
+             Central Bank of {}",
+            rate.per_dollar.round_dp(4).normalize(),
+            rate.day
+        );
+    }
+    (Passed, detail)
 }
 
 /// Assets have to equal equity plus liabilities on the balance sheet that is
@@ -160,10 +196,14 @@ fn balance_sheet(facts: &Facts) -> Outcome {
     let result = || -> Found<Outcome> {
         let value = |metric| facts.figure(metric, day).map(|f| f.figure.value);
         let assets = value(Metric::TotalAssets)?;
+        let both = value(Metric::EquityAndLiabilities);
         let equity = value(Metric::TotalEquity);
-        let sides = match (equity, value(Metric::TotalLiabilities)) {
-            (Ok(equity), Ok(liabilities)) => vec![equity, liabilities],
-            _ => vec![value(Metric::EquityAndLiabilities)?],
+        let sides = match (equity, value(Metric::TotalLiabilities), facts.market()) {
+            // Between equity and liabilities, companies in the United States can
+            // have shares that they may have to buy back.
+            (_, _, Market::UnitedStates) if both.is_ok() => vec![both?],
+            (Ok(equity), Ok(liabilities), _) => vec![equity, liabilities],
+            _ => vec![both?],
         };
         Ok(match difference(assets, &sides)? {
             None => (Passed, format!("{}: both sides are equal", day.title())),
@@ -182,6 +222,10 @@ fn balance_sheet(facts: &Facts) -> Outcome {
 /// Four quarters should add up to the year. Companies may change earlier
 /// quarters in the last one, so a gap is flagged and does not stop the rating.
 fn periods(facts: &Facts) -> Outcome {
+    if facts.market() == Market::UnitedStates {
+        let why = "companies in the United States file no results of a fourth quarter";
+        return (NotChecked, why.into());
+    }
     let mut agreed = 0;
     let mut gaps = Vec::new();
     for &year in &facts.years {
@@ -241,53 +285,113 @@ fn shares(facts: &Facts) -> Outcome {
     let Ok(year) = facts.latest_year() else {
         return (NotChecked, "there is no year to rate".into());
     };
-    let result = || -> Found<Outcome> {
-        // Paid-up capital filed on the wrong scale shows up here.
-        let shares = facts.shares_on(year.end())?.value;
-        let profit = facts.profit(year)?.figure.value;
-        let per_share = facts.figure(Metric::BasicEps, year)?.figure.value;
-        let implied = fits(per_share.checked_mul(shares))?;
-        let gap = fits(implied.checked_sub(profit))?.abs();
-        // The filed amount per share uses the average number over the year, and
-        // is rounded to the paisa.
-        let allowed = profit.abs() / Decimal::TWO + shares / Decimal::ONE_HUNDRED;
-        if gap > allowed {
-            return Err(format!(
-                "{}: profit divided by the number of shares is far from the filed earnings per share",
-                year.title()
-            ));
-        }
-        let counted = facts.share_count_day()?;
-        facts.shares_on(counted)?;
-        let day = Period::Instant(counted);
-        let paid_up = facts.figure(Metric::PaidUpEquity, day)?;
-        let filed = paid_up.filed.date;
-        if paid_up.isin_origin == IsinOrigin::Former {
-            return Err(format!(
-                "the share has a new ISIN, as after a split, and the last results with the number \
-                 of shares, filed on {filed}, are from before that"
-            ));
-        }
-        if let Some(rescaled) = facts.evidence.rescaled_on.filter(|day| *day > filed) {
-            return Err(format!(
-                "past prices changed on {rescaled}, as after a bonus, and the last results with the \
-                 number of shares were filed on {filed}"
-            ));
-        }
-        if facts.last_bar().is_ok_and(|last| last.day < counted) {
-            return Err(format!(
-                "the last price is older than the number of shares on {counted}"
-            ));
-        }
-        Ok((
-            Passed,
-            format!("counted on {counted}, fits the earnings per share"),
-        ))
+    let result = || match facts.market() {
+        Market::India => shares_in_india(facts, year),
+        Market::UnitedStates => us_shares(facts),
     };
     result().unwrap_or_else(|problem| (Failed, problem))
 }
 
+fn shares_in_india(facts: &Facts, year: Period) -> Found<Outcome> {
+    // Paid-up capital filed on the wrong scale shows up here.
+    let shares = facts.paid_up_shares(year.end())?.value;
+    let profit = facts.profit(year)?.figure.value;
+    let per_share = facts.figure(Metric::BasicEps, year)?.figure.value;
+    let implied = fits(per_share.checked_mul(shares))?;
+    let gap = fits(implied.checked_sub(profit))?.abs();
+    // The filed amount per share uses the average number over the year, and
+    // is rounded to the paisa.
+    let allowed = profit.abs() / Decimal::TWO + shares / Decimal::ONE_HUNDRED;
+    if gap > allowed {
+        return Err(format!(
+            "{}: profit divided by the number of shares is far from the filed earnings per share",
+            year.title()
+        ));
+    }
+    let counted = facts.counted()?;
+    let filed = counted.from.filed.date;
+    if counted.from.isin_origin == IsinOrigin::Former {
+        return Err(format!(
+            "the share has a new ISIN, as after a split, and the last results with the number \
+                 of shares, filed on {filed}, are from before that"
+        ));
+    }
+    still_counts(facts, counted.day, filed)?;
+    Ok((
+        Passed,
+        format!("counted on {}, fits the earnings per share", counted.day),
+    ))
+}
+
+/// The prices and the count have to be from the same side of a split.
+fn still_counts(facts: &Facts, counted: Date, filed: Date) -> Found<()> {
+    if let Some(rescaled) = facts.evidence.rescaled_on.filter(|day| *day > filed) {
+        return Err(format!(
+            "past prices changed on {rescaled}, as after a bonus, and the last results with the number \
+             of shares were filed on {filed}"
+        ));
+    }
+    if facts.last_bar().is_ok_and(|last| last.day < counted) {
+        return Err(format!(
+            "the last price is older than the number of shares on {counted}"
+        ));
+    }
+    Ok(())
+}
+
+fn us_shares(facts: &Facts) -> Found<Outcome> {
+    let counted = facts.counted()?;
+    let in_one = facts.in_one_listed()?;
+    still_counts(facts, counted.day, counted.from.filed.date)?;
+    let mut detail = format!(
+        "{} counted on {}, fits the earnings per share",
+        group_thousands(counted.shares.value, 0),
+        counted.day
+    );
+    if in_one != Decimal::ONE {
+        detail += &format!("; one listed share stands for {} of them", short(in_one));
+    }
+    detail += &public_value(facts)?;
+    Ok((Passed, detail))
+}
+
+/// Once a year, companies file what the shares cost that insiders do not hold.
+/// It shows whether the price and the count belong to the same kind of share.
+fn public_value(facts: &Facts) -> Found<String> {
+    let figures = facts.evidence.figures.iter().map(|stored| &stored.figure);
+    let floats = figures.filter(|f| f.metric == Metric::PublicFloat && f.value > Decimal::ZERO);
+    let Some(float) = floats.max_by_key(|figure| figure.period.end()) else {
+        return Ok(String::new());
+    };
+    let day = float.period.end();
+    let bars = facts.bars.iter();
+    let Some(then) = bars.rev().find(|bar| bar.day <= day) else {
+        return Ok(String::new());
+    };
+    let last = facts.last_bar()?.day;
+    let too_old = |day: Date, than: Date, days: i32| day.saturating_add(days.days()) < than;
+    if too_old(day, last, OLDEST_FLOAT_DAYS) || too_old(then.day, day, OLDEST_PRICE_DAYS) {
+        return Ok(String::new());
+    }
+    let value = facts.value_at(then.close)?.value;
+    let multiple = fits(value.checked_div(float.value))?;
+    let (least, most) = FLOAT_MULTIPLES;
+    if (least..=most).contains(&multiple) {
+        return Ok(format!(
+            "; the price fits the market value that the company filed for {day}"
+        ));
+    }
+    Err(format!(
+        "at the price of {} all shares cost {} times what the company filed for the public's \
+         shares on {day}, so the price is not the one of these shares",
+        then.day,
+        short(multiple)
+    ))
+}
+
 /// Upstox adjusts past prices for splits and bonuses, but not for demergers.
+/// Prices in the United States have no daily limits, so there a jump can be real
+/// news. Whether a split is missing shows in the number of shares.
 fn splits(facts: &Facts) -> Outcome {
     if facts.evidence.prices.is_empty() {
         return (NotChecked, "no prices are stored".into());
@@ -305,6 +409,11 @@ fn splits(facts: &Facts) -> Outcome {
     // Results from before a demerger include the part that was split off.
     let compared = facts.last_two_years().ok().and_then(|(_, y)| y.start());
     match compared {
+        _ if facts.market() == Market::UnitedStates => {
+            let move_of = short(change);
+            let event = format!("the price moved {move_of}% overnight to {}", jump.day);
+            (Flagged, format!("{event}; earlier prices are not used"))
+        }
         Some(start) if jump.day < start => {
             (Flagged, format!("{event}; earlier prices are not used"))
         }
@@ -315,11 +424,31 @@ fn splits(facts: &Facts) -> Outcome {
     }
 }
 
+/// How many days after a year its results are due, and whether there are results
+/// in between.
+fn due_days(facts: &Facts) -> (i32, bool) {
+    match facts.evidence.us.map(|us| us.yearly_form) {
+        None => (YEAR_DUE_DAYS, true),
+        Some(Some("20-F")) => (US_FOREIGN_YEAR_DUE_DAYS + WEEKDAY_DAYS, false),
+        Some(Some("40-F")) => (US_YEAR_DUE_DAYS + WEEKDAY_DAYS, false),
+        Some(_) => (US_YEAR_DUE_DAYS + WEEKDAY_DAYS, true),
+    }
+}
+
 fn freshness(facts: &Facts) -> Outcome {
     let today = facts.evidence.today;
     let mut stale = Vec::new();
+    let known = facts.years.first().map(Period::end);
+    let newer = facts.evidence.us.and_then(|us| us.newer);
+    if let Some(newer) = newer.filter(|newer| known.is_none_or(|end| newer.period_end > end)) {
+        if newer.form != QUARTERLY_FORM {
+            return (Failed, newer.to_string());
+        }
+        stale.push(newer.to_string());
+    }
+    let (year_due_days, has_quarters) = due_days(facts);
     if let Some(year) = facts.years.first() {
-        let (next, due) = next_results(year.end(), 12, YEAR_DUE_DAYS);
+        let (next, due) = next_results(year.end(), 12, year_due_days);
         if due < today {
             return (
                 Failed,
@@ -327,15 +456,19 @@ fn freshness(facts: &Facts) -> Outcome {
             );
         }
         let ends_year = |end: Date| end.month() == year.end().month();
-        let (latest, months) = latest_results(facts, *year);
-        let (next, _) = next_results(latest, months, 0);
-        let days = if ends_year(next) {
-            YEAR_DUE_DAYS
+        let (latest, months) = if has_quarters {
+            latest_results(facts, *year)
         } else {
-            QUARTER_DUE_DAYS
+            (year.end(), 12)
+        };
+        let (next, _) = next_results(latest, months, 0);
+        let days = match facts.market() {
+            _ if ends_year(next) => year_due_days,
+            Market::India => QUARTER_DUE_DAYS,
+            Market::UnitedStates => QUARTER_DUE_DAYS + WEEKDAY_DAYS,
         };
         let (_, due) = next_results(latest, months, days);
-        if due < today {
+        if due < today && newer.is_none() {
             stale.push(format!(
                 "the results to {next} were due by {due} and are not stored"
             ));

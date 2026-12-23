@@ -16,6 +16,17 @@ pub enum MetricKind {
     /// The position at the end of a period, which filings print beside the
     /// income statement and so date with the whole period.
     EndOfPeriod,
+    /// A number of shares at one date.
+    Count,
+    /// The average number of shares over a duration.
+    AverageCount,
+}
+
+impl MetricKind {
+    /// Whether the figure is a number of shares and not an amount of money.
+    pub const fn is_count(self) -> bool {
+        matches!(self, Self::Count | Self::AverageCount)
+    }
 }
 
 macro_rules! metrics {
@@ -63,18 +74,28 @@ metrics! {
     /// Includes the share that belongs to minority holders.
     NetProfit, "net_profit", "Net profit", Flow;
     NetProfitOwners, "net_profit_owners", "Net profit, owners of parent", Flow;
+    NetProfitMinority, "net_profit_minority", "Net profit, minority holders", Flow;
+    /// What is left for the ordinary shares after the dividends of preferred
+    /// ones. Companies without preferred shares seldom state it.
+    NetProfitOrdinary, "net_profit_ordinary", "Net profit, ordinary shareholders", Flow;
     BasicEps, "basic_eps", "Basic EPS", PerShare;
     DilutedEps, "diluted_eps", "Diluted EPS", PerShare;
     TotalAssets, "total_assets", "Total assets", Balance;
     /// Includes the share that belongs to minority holders.
     TotalEquity, "total_equity", "Total equity", Balance;
     EquityOwners, "equity_owners", "Equity, owners of parent", Balance;
+    EquityMinority, "equity_minority", "Equity, minority holders", Balance;
+    /// The part of the owners' equity that holders of preferred shares would get
+    /// back before the others. Few companies have any.
+    EquityPreferred, "equity_preferred", "Equity, preferred shareholders", Balance;
     TotalLiabilities, "total_liabilities", "Total liabilities", Balance;
     EquityAndLiabilities, "equity_and_liabilities", "Equity and liabilities", Balance;
     /// Banks report this in place of a single equity figure.
     ReservesAndSurplus, "reserves_and_surplus", "Reserves and surplus", Balance;
     BorrowingsNonCurrent, "borrowings_non_current", "Borrowings, non-current", Balance;
     BorrowingsCurrent, "borrowings_current", "Borrowings, current", Balance;
+    /// All borrowings in one figure, for filings that do not split them in two.
+    Borrowings, "borrowings", "Borrowings, all", Balance;
     Deposits, "deposits", "Deposits", Balance;
     Advances, "advances", "Advances", Balance;
     /// Loans on which payments have stopped (non-performing assets).
@@ -85,6 +106,13 @@ metrics! {
     PaidUpEquity, "paid_up_equity", "Paid-up equity share capital", EndOfPeriod;
     FaceValue, "face_value", "Face value per share", EndOfPeriod;
     CashFromOperations, "cash_from_operations", "Cash from operating activities", Flow;
+    /// Counted on the day that the cover page of a filing names.
+    SharesOutstanding, "shares_outstanding", "Number of shares", Count;
+    /// Counts what options and the like would add.
+    AverageShares, "average_shares", "Average number of shares, diluted", AverageCount;
+    /// What the shares cost that are not held by insiders, as filed with the
+    /// SEC once a year.
+    PublicFloat, "public_float", "Market value of the public's shares", EndOfPeriod;
 }
 
 impl fmt::Display for Metric {

@@ -64,10 +64,22 @@ impl Report {
         }
     }
 
+    /// Whether the rating puts prices next to amounts in another currency.
+    fn is_converted(&self) -> bool {
+        let foreign = |stored: &StoredFigure| {
+            let currency = stored.figure.currency;
+            currency != self.market().currency() && currency != Currency::NONE
+        };
+        self.assessment.is_some() && self.figures.iter().any(foreign)
+    }
+
     fn sources(&self) -> &'static str {
         match self.market() {
             Market::India => {
                 "Prices of NSE and BSE: Upstox, for private use only. Results: the company's filings."
+            }
+            Market::UnitedStates if self.is_converted() => {
+                "Prices: post-no-preference/stocks on DoltHub, CC BY-SA 4.0. Results: filings with the SEC. Exchange rate: ECB."
             }
             Market::UnitedStates => {
                 "Prices: post-no-preference/stocks on DoltHub, CC BY-SA 4.0. Results: filings with the SEC."

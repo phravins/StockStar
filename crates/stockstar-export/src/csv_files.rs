@@ -88,6 +88,16 @@ fn rating(assessment: &Assessment) -> Result<Vec<u8>, ExportError> {
             ]);
         }
     }
+    for left in &assessment.left_out {
+        rows.push([
+            Cell::text("Left out"),
+            Cell::text(left.measure.label()),
+            Cell::Empty,
+            Cell::Empty,
+            Cell::Empty,
+            Cell::text(left.because.clone()),
+        ]);
+    }
     for check in &assessment.checks {
         rows.push([
             Cell::text("Check"),

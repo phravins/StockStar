@@ -11,7 +11,7 @@ use std::{
 use fake_server::FakeServer;
 use jiff::civil::Date;
 use stockstar_core::{Isin, PriceFetch};
-use stockstar_sources::upstox::{Exchange, Upstox, UpstoxError};
+use stockstar_sources::upstox::{Exchange, Token, Upstox, UpstoxError};
 
 const NO_PRICES: &str = r#"{"status":"success","data":{"candles":[]}}"#;
 const NO_GAP: Duration = Duration::from_millis(1);
@@ -140,4 +140,50 @@ async fn other_addresses_must_use_https() {
         .daily_prices(Exchange::Nse, &share(), day(TWO_DAYS[0]), day(TWO_DAYS[1]))
         .await;
     assert!(matches!(result, Err(UpstoxError::Network(_))));
+}
+
+const REFUSED: &str = r#"{"status":"error","errors":[{"errorCode":"UDAPI100050","message":"Invalid token used to access API"}]}"#;
+
+#[tokio::test]
+async fn a_token_is_sent_for_results_and_not_for_prices() {
+    let server = FakeServer::start(|path| match path.contains("/fundamentals/") {
+        true => (200, r#"{"status":"success","data":{}}"#.into()),
+        false => (200, NO_PRICES.into()),
+    })
+    .await;
+    let upstox = Upstox::for_tests(&server.address, NO_GAP).unwrap();
+    assert_eq!(upstox.try_token().await, Err(UpstoxError::NoToken));
+    assert!(server.take_requests().is_empty());
+
+    let upstox = upstox.with_token(Token::new("made-up"));
+    upstox.try_token().await.unwrap();
+    assert_eq!(server.take_tokens(), ["Bearer made-up"]);
+    let two = TWO_DAYS.map(day);
+    upstox
+        .daily_prices(Exchange::Nse, &share(), two[0], two[1])
+        .await
+        .unwrap();
+    assert!(server.take_tokens().is_empty());
+}
+
+#[tokio::test]
+async fn a_token_that_is_not_accepted_is_named_but_not_shown() {
+    let server = FakeServer::start(|_| (401, REFUSED.into())).await;
+    let upstox = Upstox::for_tests(&server.address, NO_GAP).unwrap();
+    let upstox = upstox.with_token(Token::new("made-up"));
+    let error = upstox.try_token().await.unwrap_err();
+    assert_eq!(error, UpstoxError::BadToken);
+    assert!(!format!("{error} {error:?}").contains("made-up"));
+    // It is asked once: the answer would not change.
+    assert_eq!(server.take_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn no_network_error_shows_the_token() {
+    // Nothing listens there.
+    let upstox = Upstox::for_tests("http://127.0.0.1:9", NO_GAP).unwrap();
+    let upstox = upstox.with_token(Token::new("made-up"));
+    let error = upstox.try_token().await.unwrap_err();
+    assert!(matches!(error, UpstoxError::Network(_)), "{error:?}");
+    assert!(!format!("{error} {error:?}").contains("made-up"));
 }

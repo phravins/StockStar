@@ -11,7 +11,7 @@ use stockstar_core::DailyBar;
 
 /// One old share became `factor` new ones before trading began on `day`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Split {
+pub struct Split {
     pub day: Date,
     pub factor: Decimal,
 }
@@ -23,7 +23,8 @@ const VISIBLE: Decimal = Decimal::from_parts(125, 0, 0, false, 2);
 const SAME_SPLIT_DAYS: i32 = 60;
 
 /// Changes `bars`, which are oldest first. Splits outside of them do nothing.
-pub(super) fn apply(bars: &mut [DailyBar], splits: &[Split]) {
+/// Gives the splits that counted, oldest first.
+pub(super) fn apply(bars: &mut [DailyBar], splits: &[Split]) -> Vec<Split> {
     let mut shown: Vec<(usize, &Split, Decimal)> = splits
         .iter()
         .filter_map(|split| {
@@ -47,11 +48,13 @@ pub(super) fn apply(bars: &mut [DailyBar], splits: &[Split]) {
             used.push((place, split));
         }
     }
-    for (place, split) in used {
-        for bar in &mut bars[..place] {
+    used.sort_by_key(|(_, split)| split.day);
+    for (place, split) in &used {
+        for bar in &mut bars[..*place] {
             scale(bar, split.factor);
         }
     }
+    used.into_iter().map(|(_, split)| split.clone()).collect()
 }
 
 /// More splits than any share has in the years that are fetched.

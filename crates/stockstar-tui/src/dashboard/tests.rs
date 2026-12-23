@@ -1,4 +1,4 @@
-//! Works the dashboard with keys and reads what it draws.
+//! Works the dashboard with keys and the mouse and reads what it draws.
 
 use std::sync::mpsc::Receiver;
 
@@ -7,6 +7,16 @@ use stockstar_core::{Market, Venue};
 
 use super::*;
 use crate::commands::rate::tests::{NOW, store_with_results, trade};
+
+/// Windows of every shape: small, usual, large, wide and high.
+const WINDOWS: [(u16, u16); 6] = [
+    (64, 18),
+    (80, 24),
+    (100, 30),
+    (200, 60),
+    (300, 18),
+    (64, 100),
+];
 
 struct Desk {
     app: App,
@@ -101,6 +111,44 @@ impl Desk {
             .to_owned()
     }
 
+    fn mouse(&mut self, kind: MouseEventKind, (column, row): (u16, u16)) -> &mut Self {
+        self.app.point(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        self
+    }
+
+    /// Where a text begins in a window of this size.
+    #[track_caller]
+    fn place(&mut self, text: &str, (width, height): (u16, u16)) -> (u16, u16) {
+        let screen = self.size(width, height);
+        let found = (0..).zip(screen.lines()).find_map(|(row, line)| {
+            let before = &line[..line.find(text)?];
+            Some((u16::try_from(before.chars().count()).unwrap(), row))
+        });
+        found.unwrap_or_else(|| panic!("no {text} in\n{screen}"))
+    }
+
+    /// Clicks on a text in a window of this size.
+    #[track_caller]
+    fn click_in(&mut self, text: &str, window: (u16, u16)) -> &mut Self {
+        let place = self.place(text, window);
+        self.mouse(MouseEventKind::Down(MouseButton::Left), place)
+            .mouse(MouseEventKind::Up(MouseButton::Left), place)
+    }
+
+    #[track_caller]
+    fn click(&mut self, text: &str) -> &mut Self {
+        self.click_in(text, (130, 40))
+    }
+
+    fn wheel(&mut self, kind: MouseEventKind) -> &mut Self {
+        self.mouse(kind, (20, 10))
+    }
+
     fn asked(&self) -> Vec<Task> {
         self.tasks.try_iter().collect()
     }
@@ -176,7 +224,12 @@ fn the_overview_explains_the_stars() {
     );
     has(
         &desk.line("Performance"),
-        &["35%", "█", "Revenue +15.0%", "ROE 20.0%"],
+        &["35%", "█", "Revenue +14.6%", "ROE 20.0%"],
+    );
+    has(&screen, &["10 of 11 measures"]);
+    has(
+        &desk.line("Left out: Cash behind the profit"),
+        &["is not stored"],
     );
     has(&desk.line("Valuation"), &["20%", "P/E", "P/B"]);
     has(&desk.line("Profit grew"), &["+ "]);
@@ -378,14 +431,7 @@ fn files_are_imported_one_by_one_or_all() {
 #[test]
 fn every_screen_fits_every_window() {
     let mut desk = Desk::rated();
-    for (width, height) in [
-        (64, 18),
-        (80, 24),
-        (100, 30),
-        (200, 60),
-        (300, 18),
-        (64, 100),
-    ] {
+    for (width, height) in WINDOWS {
         for key in ["/e", "2", "3", "4", "5", "6"] {
             desk.key(KeyCode::Esc);
             desk.press(key);
@@ -449,4 +495,272 @@ fn prices_are_fetched_market_by_market_after_the_lists() {
         shares: vec!["INE0SYNTH010".into()],
     };
     assert_eq!(desk.asked(), [here]);
+}
+
+#[test]
+fn a_click_on_its_name_opens_a_screen() {
+    let mut desk = Desk::rated();
+    for window in WINDOWS {
+        for (index, (screen, name)) in Screen::ALL.into_iter().enumerate() {
+            // The number and the last letter belong to it as well.
+            desk.click_in(&format!("{} {name}", index + 1), window);
+            assert_eq!(desk.app.screen, screen, "{window:?}");
+            desk.app.screen = Screen::Watchlist;
+            let (column, row) = desk.place(name, window);
+            let end = column + u16::try_from(name.len()).unwrap() - 1;
+            desk.mouse(MouseEventKind::Down(MouseButton::Left), (end, row));
+            assert_eq!(desk.app.screen, screen, "{window:?}");
+        }
+    }
+    // Also while something is typed, where a digit would go into the field.
+    desk.press("1/exam").click("2 Overview");
+    has(&desk.screen(), &["Worth a closer look"]);
+    desk.press("6f/some").click("1 Watchlist");
+    has(&desk.screen(), &["/ exam"]);
+    assert!(!desk.app.list.typing && desk.app.imports.typing.is_none());
+}
+
+#[test]
+fn a_share_is_found_and_added_with_the_mouse() {
+    let mut desk = Desk::rated();
+    desk.click("click or press /").press("other");
+    has(&desk.screen(), &["/ other", "OTHERCO"]);
+    // One click picks it, and the second one adds it.
+    desk.click("OTHERCO");
+    assert_eq!(desk.asked(), []);
+    desk.click("OTHERCO");
+    let wanted = Task::Fetch {
+        market: Market::India,
+        shares: vec!["INE0OTHER012".into()],
+    };
+    assert_eq!(desk.asked(), [wanted]);
+    has(&desk.line("OTHERCO"), &["No prices yet"]);
+}
+
+#[test]
+fn a_row_is_picked_by_one_click_and_opened_by_two() {
+    let mut desk = Desk::rated();
+    desk.press("aother").key(KeyCode::Enter);
+    for window in WINDOWS {
+        for symbol in ["EXAMPLEIND", "OTHERCO"] {
+            desk.app.clicks = Clicks::default();
+            desk.click_in(symbol, window);
+            assert_eq!(desk.app.screen, Screen::Watchlist);
+            let picked = desk.app.list.picked_company().unwrap();
+            assert_eq!(picked.symbol.as_deref(), Some(symbol), "{window:?}");
+            desk.click_in(symbol, window);
+            assert_eq!(desk.app.screen, Screen::Overview, "{window:?}");
+            desk.press("1");
+        }
+    }
+    // Two clicks on different rows open nothing, and neither do empty places.
+    desk.click("EXAMPLEIND").click("OTHERCO");
+    desk.click("How to read this").click("How to read this");
+    assert_eq!(desk.app.screen, Screen::Watchlist);
+}
+
+#[test]
+fn the_rows_of_filings_and_sources_are_picked() {
+    let mut desk = Desk::rated();
+    desk.press("4").click("31 Mar 2025");
+    has(&desk.screen(), &["File Consolidated-2025-03-31.xml"]);
+    desk.press("5");
+    let row = desk.app.company.as_ref().unwrap().figures.len() - 1;
+    desk.key(KeyCode::End).screen();
+    assert_eq!(desk.app.sources.selected(), Some(row));
+    // The list is scrolled now, and the header above the rows is none of them.
+    let (column, header) = desk.place("Figure ", (130, 24));
+    let first = desk.app.sources.offset();
+    assert!(first > 0);
+    let press = MouseEventKind::Down(MouseButton::Left);
+    desk.mouse(press, (column, header));
+    assert_eq!(desk.app.sources.selected(), Some(row));
+    desk.mouse(press, (column, header + 1));
+    assert_eq!(desk.app.sources.selected(), Some(first));
+}
+
+#[test]
+fn a_click_on_a_key_at_the_bottom_is_that_key() {
+    let mut desk = Desk::rated();
+    desk.click("l messages");
+    has(&desk.screen(), &["Messages", "Nothing has happened yet"]);
+    // What lies under the messages cannot be clicked, but their key can.
+    desk.click("Nothing has happened");
+    has(&desk.screen(), &["Messages"]);
+    desk.click("Esc close");
+    assert!(desk.app.log_open.is_none());
+    desk.click("Enter open");
+    assert_eq!(desk.app.screen, Screen::Overview);
+    desk.click("s sources");
+    assert_eq!(desk.app.screen, Screen::Sources);
+    // Of two keys the first letter is the one and the rest is the other.
+    desk.click("↓ move").click("↓ move");
+    assert_eq!(desk.app.sources.selected(), Some(2));
+    desk.click("↑↓ move");
+    assert_eq!(desk.app.sources.selected(), Some(1));
+    for window in WINDOWS {
+        desk.app.quit = false;
+        desk.click_in("q quit", window);
+        assert!(desk.app.quit, "{window:?}");
+    }
+}
+
+#[test]
+fn a_click_on_the_chart_points_at_that_day() {
+    let mut desk = Desk::rated();
+    desk.press("3m");
+    let press = MouseEventKind::Down(MouseButton::Left);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    let days = desk.app.company.as_ref().unwrap().bars.len();
+    for window in WINDOWS {
+        desk.size(window.0, window.1);
+        let spots = (0..window.1).find_map(|row| {
+            let mut columns = (0..window.0).filter_map(|column| desk.app.spots.at(column, row));
+            columns.find(|(_, spot)| *spot == Spot::Chart)
+        });
+        let (chart, _) = spots.unwrap();
+        desk.mouse(press, (chart.left(), chart.y));
+        assert_eq!(desk.app.charts.cursor, Some(days - 1), "{window:?}");
+        desk.mouse(drag, (chart.right() - 1, chart.y));
+        assert_eq!(desk.app.charts.cursor, Some(0), "{window:?}");
+        // Beyond the end it stays there, until the button is let go.
+        desk.mouse(drag, (0, 0));
+        assert_eq!(desk.app.charts.cursor, Some(days - 1));
+        desk.mouse(MouseEventKind::Up(MouseButton::Left), (0, 0));
+        desk.mouse(drag, (chart.right() - 1, chart.y));
+        assert_eq!(desk.app.charts.cursor, Some(days - 1));
+        // The upright line is drawn where the click was. The price never
+        // changes here, so nothing else is in the top line of the chart.
+        for part in 1..4 {
+            let column = chart.x + chart.width * part / 4;
+            desk.mouse(press, (column, chart.y));
+            let screen = desk.size(window.0, window.1);
+            let line = screen.lines().nth(usize::from(chart.y)).unwrap();
+            let is_dots = |letter: char| ('\u{2801}'..='\u{28ff}').contains(&letter);
+            let drawn = line.chars().position(is_dots);
+            assert_eq!(drawn, Some(usize::from(column)), "{window:?}\n{screen}");
+        }
+    }
+}
+
+#[test]
+fn the_wheel_moves_in_lists_messages_and_charts() {
+    use MouseEventKind::{ScrollDown, ScrollUp};
+    let mut desk = Desk::rated();
+    desk.press("aother").key(KeyCode::Enter);
+    let symbol = |desk: &Desk| desk.app.list.picked_company().unwrap().symbol.clone();
+    desk.wheel(ScrollUp).wheel(ScrollUp);
+    assert_eq!(symbol(&desk).as_deref(), Some("EXAMPLEIND"));
+    // It does not change the company by accident.
+    desk.press("2").wheel(ScrollDown);
+    assert_eq!(symbol(&desk).as_deref(), Some("EXAMPLEIND"));
+    desk.press("3").wheel(ScrollUp).wheel(ScrollUp);
+    assert_eq!(desk.app.charts.cursor, Some(2));
+    desk.wheel(ScrollDown);
+    assert_eq!(desk.app.charts.cursor, Some(1));
+    desk.press("5").screen();
+    desk.wheel(ScrollDown);
+    assert_eq!(desk.app.sources.selected(), Some(1));
+    for number in 0..100 {
+        desk.app.note(format!("line {number}"));
+    }
+    desk.press("l").screen();
+    desk.wheel(ScrollUp);
+    assert_eq!(desk.app.log_open, Some(WHEEL_LINES));
+    desk.wheel(ScrollDown).wheel(ScrollDown);
+    assert_eq!(desk.app.log_open, Some(0));
+}
+
+#[test]
+fn moving_the_mouse_draws_nothing_anew() {
+    let mut desk = Desk::rated();
+    desk.screen();
+    desk.app.changed = false;
+    for kind in [
+        MouseEventKind::Moved,
+        MouseEventKind::Drag(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+        MouseEventKind::Down(MouseButton::Right),
+    ] {
+        desk.mouse(kind, (20, 1));
+        assert!(!desk.app.changed, "{kind:?}");
+    }
+    // A window that is too small has nothing to click.
+    desk.size(20, 5);
+    desk.mouse(MouseEventKind::Down(MouseButton::Left), (3, 1));
+    assert_eq!(desk.app.screen, Screen::Watchlist);
+}
+
+#[test]
+fn a_file_is_imported_with_the_mouse() {
+    let folder = tempfile::tempdir().unwrap();
+    for name in ["a.xml", "b.xml"] {
+        std::fs::write(folder.path().join(name), "<x/>").unwrap();
+    }
+    let mut desk = Desk::rated();
+    desk.press("6").click("Results files (XBRL) in this folder");
+    desk.press(&folder.path().display().to_string());
+    // A click into the field keeps what is typed.
+    desk.click("Type a folder").click("Enter use");
+    desk.click("b.xml");
+    assert_eq!(desk.asked(), []);
+    desk.click("b.xml ");
+    let files = vec![folder.path().join("b.xml")];
+    assert_eq!(desk.asked(), [Task::Import { files }]);
+}
+
+#[test]
+fn a_token_is_pasted_tried_and_never_shown() {
+    let mut desk = Desk::rated();
+    desk.click("u connect Upstox");
+    has(&desk.screen(), &["Connect Upstox", "No token is saved yet"]);
+    // Letters go into the field, also those that are keys elsewhere.
+    desk.press("quit-made.up1").key(KeyCode::Backspace);
+    let screen = desk.screen();
+    has(&screen, &["••••••••••••▏ 12 letters"]);
+    assert!(!screen.contains("quit-made") && !desk.app.quit);
+    desk.key(KeyCode::Enter);
+    let token = Token::new("quit-made.up").unwrap();
+    let task = Task::Connect(token);
+    assert_eq!(desk.asked(), std::slice::from_ref(&task));
+    desk.tell.send(News::Started(task.clone())).unwrap();
+    has(&desk.screen(), &["Asking Upstox whether it accepts"]);
+    let error = stockstar_sources::upstox::UpstoxError::BadToken;
+    let refused = News::Done(task.clone(), Err(error.into()));
+    desk.tell.send(refused).unwrap();
+    has(&desk.screen(), &["Upstox does not accept the token"]);
+    assert_eq!(desk.app.known, Known::None);
+    desk.tell.send(News::Done(task, Ok(Outcome::Good))).unwrap();
+    has(&desk.screen(), &["Accepted: Upstox is connected"]);
+    desk.press("l");
+    assert!(!desk.screen().contains("quit-made"));
+    desk.key(KeyCode::Esc).press("u");
+    has(&desk.screen(), &["A token is saved. A new one replaces it"]);
+}
+
+#[test]
+fn the_field_for_a_token_fits_and_closes() {
+    let mut desk = Desk::rated();
+    for window in WINDOWS {
+        desk.press("u").press(&"x".repeat(500));
+        let screen = desk.size(window.0, window.1);
+        has(
+            &screen,
+            &["Paste it here", "500 letters", "to Upstox only."],
+        );
+        // Nothing behind it can be clicked or moved.
+        let picked = desk.app.list.picked_company().unwrap().share.clone();
+        desk.click_in("Paste it here", window);
+        desk.wheel(MouseEventKind::ScrollDown);
+        assert_eq!(desk.app.list.picked_company().unwrap().share, picked);
+        desk.click_in("Esc close", window);
+        assert!(desk.app.connect.is_none(), "{window:?}");
+    }
+    desk.press("u").key(KeyCode::Enter);
+    has(&desk.screen(), &["There is nothing in the field yet"]);
+    desk.press("two words").key(KeyCode::Enter);
+    has(&desk.screen(), &["That is no token"]);
+    desk.click("2 Overview");
+    assert!(desk.app.connect.is_none() && desk.asked().is_empty());
+    assert_eq!(desk.app.screen, Screen::Overview);
 }

@@ -2,8 +2,11 @@ use rust_decimal::Decimal;
 use stockstar_core::{Currency, Figure, Market, Metric, MetricKind, group_indian, group_thousands};
 
 /// Writes a figure for reading: rupee amounts in crore, those in other
-/// currencies in millions, and amounts per share in full.
+/// currencies in millions, and amounts per share and numbers of shares in full.
 pub fn amount(figure: &Figure) -> String {
+    if figure.metric.kind().is_count() {
+        return group_thousands(figure.value, 0);
+    }
     let per_share =
         figure.metric.kind() == MetricKind::PerShare || figure.metric == Metric::FaceValue;
     let currency = figure.currency;

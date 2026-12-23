@@ -23,6 +23,8 @@ pub struct CompanySummary {
     /// The end of the latest period that any filing covers.
     pub last_period_end: Option<Date>,
     pub newer: Option<NewerFiling>,
+    /// The form of the last yearly results from the SEC, for example 10-K.
+    pub yearly_form: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +37,8 @@ pub struct StoredFiling {
     pub filed: FilingDate,
     pub isin_origin: IsinOrigin,
     pub file_name: String,
+    /// The name of the form, if the source has one.
+    pub form: Option<String>,
     pub sha256: String,
     pub fetched_at: Timestamp,
     pub figures: u32,
@@ -60,7 +64,9 @@ impl Store {
     ) -> Result<Vec<CompanySummary>, StoreError> {
         let sql = "
             SELECT c.share, c.name, c.symbol, NULLIF(c.entity_kind, 'unknown'),
-                COUNT(f.id), MAX(f.period_end), n.form, n.period_end, n.filed_date
+                COUNT(f.id), MAX(f.period_end), n.form, n.period_end, n.filed_date,
+                (SELECT y.form FROM filing y WHERE y.share = c.share AND y.audited = 1
+                     AND y.form IS NOT NULL ORDER BY y.period_end DESC, y.version LIMIT 1)
             FROM company c LEFT JOIN filing f ON f.share = c.share
             LEFT JOIN newer_filing n ON n.share = c.share
             WHERE (?1 IS NULL OR c.share = ?1 OR c.symbol = ?1)
@@ -85,6 +91,10 @@ impl Store {
                 filings: row.get(4)?,
                 last_period_end: parsed_or_null(row, 5)?,
                 newer,
+                yearly_form: row.get::<_, Option<String>>(9)?.map(|form| {
+                    // A correction is due on no other day than what it corrects.
+                    form.strip_suffix("/A").unwrap_or(&form).to_owned()
+                }),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -116,14 +126,16 @@ impl Store {
                 SELECT g.metric, g.period_start, g.period_end, g.value, g.currency, g.tag,
                     k.standard, k.audited, k.filed_date, k.filed_time, k.filed_origin, k.version,
                     k.isin_origin, COALESCE(k.accession, s.file_name), s.sha256, s.fetched_at,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY g.metric, g.period_end, COALESCE(g.period_start, '')
-                        ORDER BY k.filed_date DESC, COALESCE(k.filed_time, '') DESC,
-                            k.version DESC, k.id DESC
-                    ) AS place
+                    LEAD(g.value) OVER newest AS before,
+                    ROW_NUMBER() OVER newest AS place
                 FROM figure g
                 JOIN known k ON k.id = g.filing_id AND k.counts
                 JOIN source_file s ON s.id = k.source_file_id
+                WINDOW newest AS (
+                    PARTITION BY g.metric, g.period_end, COALESCE(g.period_start, '')
+                    ORDER BY k.filed_date DESC, COALESCE(k.filed_time, '') DESC,
+                        k.version DESC, k.id DESC
+                )
             )
             SELECT * FROM ranked WHERE place = 1";
         let mut statement = self.db.prepare_cached(sql)?;
@@ -137,6 +149,7 @@ impl Store {
                     currency: parsed(row, 4)?,
                     tag: row.get(5)?,
                 },
+                before: parsed_or_null(row, 16)?,
                 standard: parsed(row, 6)?,
                 audited: row.get(7)?,
                 filed: filing_date(row, 8)?,
@@ -166,7 +179,7 @@ impl Store {
             SELECT f.id, f.basis, f.standard, f.audited, f.period_start, f.period_end,
                 f.filed_date, f.filed_time, f.filed_origin, f.version, f.isin_origin,
                 COALESCE(f.accession, s.file_name), s.sha256, s.fetched_at,
-                (SELECT COUNT(*) FROM figure g WHERE g.filing_id = f.id)
+                (SELECT COUNT(*) FROM figure g WHERE g.filing_id = f.id), f.form
             FROM filing f JOIN source_file s ON s.id = f.source_file_id
             WHERE f.share = ?1
             ORDER BY f.period_end DESC, f.basis, f.version DESC";
@@ -185,6 +198,7 @@ impl Store {
                 sha256: row.get(12)?,
                 fetched_at: parsed(row, 13)?,
                 figures: row.get(14)?,
+                form: row.get(15)?,
                 held: Vec::new(),
             };
             Ok((id, filing))

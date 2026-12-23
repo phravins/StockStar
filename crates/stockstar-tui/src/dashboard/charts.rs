@@ -6,7 +6,7 @@ use ratatui::{
     crossterm::event::KeyCode,
     layout::{Constraint, Layout, Rect},
     style::{Style, Stylize},
-    symbols::Marker,
+    symbols::{self, Marker},
     text::{Line, Span},
     widgets::{Axis, Chart, Dataset, GraphType, Paragraph},
 };
@@ -15,6 +15,7 @@ use stockstar_core::DailyBar;
 
 use super::{
     company::{Company, Point, Year},
+    mouse::{Spot, Spots},
     overview::{unit, year_name},
     theme::{self, Tone, heading, panel},
 };
@@ -58,7 +59,30 @@ impl Charts {
         self.cursor = self.cursor.map(|back| back.min(most));
     }
 
-    pub fn draw(&self, frame: &mut Frame, area: Rect, company: &Company) {
+    /// Moves the pointer to the day at a column of the chart in `area`.
+    pub fn point_at(&mut self, column: u16, area: Rect, company: &Company) {
+        let bars = &company.bars[first_shown(&company.bars, self.range)..];
+        let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
+            return;
+        };
+        // The outer columns are the first and the last day.
+        let end = area.width.saturating_sub(1).max(1);
+        let place = column.saturating_sub(area.x).min(end);
+        let day = days_between(first.day, last.day) * f64::from(place) / f64::from(end);
+        // There is no price on some days, so the closest one counts.
+        let after = bars.partition_point(|bar| days_between(first.day, bar.day) < day);
+        let after = after.min(bars.len() - 1);
+        let before = after.saturating_sub(1);
+        let away = |place: usize| (days_between(first.day, bars[place].day) - day).abs();
+        let closest = if away(before) < away(after) {
+            before
+        } else {
+            after
+        };
+        self.cursor = Some(bars.len() - 1 - closest);
+    }
+
+    pub fn draw(&self, frame: &mut Frame, area: Rect, company: &Company, spots: &mut Spots) {
         let results = if area.height >= 20 && !company.years.is_empty() {
             u16::try_from(company.years.len()).unwrap_or(0) + 2
         } else {
@@ -80,9 +104,9 @@ impl Charts {
                 .cursor
                 .and_then(|back| (company.bars.len() - first).checked_sub(back + 1)),
         };
-        shown.draw_prices(frame, prices);
+        shown.draw_prices(frame, prices, spots);
         if falls.height > 0 {
-            shown.draw_falls(frame, falls);
+            shown.draw_falls(frame, falls, spots);
         }
         if results.height > 0 {
             draw_results(frame, results, company);
@@ -113,7 +137,7 @@ struct Shown<'a> {
 }
 
 impl Shown<'_> {
-    fn draw_prices(&self, frame: &mut Frame, area: Rect) {
+    fn draw_prices(&self, frame: &mut Frame, area: Rect, spots: &mut Spots) {
         let company = self.company;
         let Some(last) = self.bars.last() else {
             let block = panel(heading(company.name()));
@@ -185,9 +209,10 @@ impl Shown<'_> {
                 [label(low), label(middle), label(high)],
             ));
         frame.render_widget(chart, area);
+        add_graph(frame, area, spots);
     }
 
-    fn draw_falls(&self, frame: &mut Frame, area: Rect) {
+    fn draw_falls(&self, frame: &mut Frame, area: Rect, spots: &mut Spots) {
         let mut title = heading("Fall from the highest price so far");
         let Some(first) = self.bars.first() else {
             frame.render_widget(panel(title), area);
@@ -215,6 +240,7 @@ impl Shown<'_> {
             .x_axis(self.days_axis())
             .y_axis(value_axis([low, 0.0], labels));
         frame.render_widget(chart, area);
+        add_graph(frame, area, spots);
     }
 
     /// The two ends of an upright line at the chosen day.
@@ -235,6 +261,21 @@ impl Shown<'_> {
             .bounds([0.0, span])
             .labels([first, middle, last].map(name))
             .style(theme::lines())
+    }
+}
+
+/// Notes where the lines of a chart are. The labels beside them have different
+/// widths, so the axis that was drawn tells where they begin.
+fn add_graph(frame: &mut Frame, area: Rect, spots: &mut Spots) {
+    let inner = panel("").inner(area);
+    let buffer = frame.buffer_mut();
+    let is_axis = |x: &u16| buffer[(*x, inner.y)].symbol() == symbols::line::VERTICAL;
+    if inner.height > 0
+        && let Some(axis) = (inner.left()..inner.right()).find(is_axis)
+    {
+        let x = axis + 1;
+        let width = inner.right() - x;
+        spots.add(Rect { x, width, ..inner }, Spot::Chart);
     }
 }
 

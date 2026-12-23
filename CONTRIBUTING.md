@@ -22,8 +22,8 @@ cannot be imported, add the output of `stockstar inspect FILE`.
 
 ## Suggest a data source
 
-It has to allow programs to use the data, and it should need no account. Please add a link to
-its terms. Services that scrape other websites are not used, and neither is Yahoo Finance.
+It has to allow programs to use and keep the data, and it should need no account. Please add a
+link to its terms. Services that scrape other websites are not used, and neither is Yahoo Finance.
 
 ## Send a change
 
@@ -47,7 +47,7 @@ its terms. Services that scrape other websites are not used, and neither is Yaho
 back prices from days without trading".
 
 **Rating rules:** a change to the steps or weights needs a reason that others can check, such as
-a test on past data.
+a [test on past years](docs/development.md#testing-the-stars-on-past-years).
 
 ## Licence of your work
 

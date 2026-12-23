@@ -19,7 +19,10 @@ use super::{
     theme::{self, Tone, heading, panel, right},
     words::{behind, points_of, signed, strengths, suggestion, weak_points},
 };
-use crate::format::{price, sign};
+use crate::{
+    commands::rate::measures,
+    format::{price, sign},
+};
 
 pub fn draw(frame: &mut Frame, area: Rect, company: &Company) {
     let [top, rest] = Layout::vertical([Constraint::Length(7), Constraint::Fill(1)]).areas(area);
@@ -110,7 +113,7 @@ fn draw_suggestion(frame: &mut Frame, area: Rect, company: &Company) {
         }
         None => {
             let why = match company.market() {
-                Market::UnitedStates => "Only companies in India are rated so far.",
+                Market::UnitedStates => "The open data of the SEC has no results of this company.",
                 Market::India => "A rating needs the results of three years and the prices.",
             };
             vec![Line::styled("No rating", theme::quiet()).bold(), why.into()]
@@ -130,12 +133,17 @@ fn draw_suggestion(frame: &mut Frame, area: Rect, company: &Company) {
 
 fn draw_rating(frame: &mut Frame, area: Rect, assessment: &Assessment) {
     let count = u16::try_from(assessment.factors.len()).unwrap_or(0);
-    let is_roomy = area.height >= 2 * count + 3 + 6;
-    let height = if is_roomy { 2 * count + 3 } else { count + 2 };
+    let left_out = u16::try_from(assessment.left_out.len()).unwrap_or(0);
+    let is_roomy = area.height >= 2 * count + 3 + 6 + left_out;
+    let height = left_out + if is_roomy { 2 * count + 3 } else { count + 2 };
     let [factors, remarks] =
         Layout::vertical([Constraint::Length(height), Constraint::Fill(1)]).areas(area);
 
-    let block = panel(heading("What the stars are made of"));
+    let mut title = heading("What the stars are made of");
+    if let Some(measures) = measures(assessment) {
+        title.push_span(Span::styled(format!("  {measures}"), theme::quiet()));
+    }
+    let block = panel(title);
     let inner = block.inner(factors);
     let bar = if inner.width >= 100 { 24 } else { 12 };
     let mut lines = Vec::new();
@@ -154,6 +162,14 @@ fn draw_rating(frame: &mut Frame, area: Rect, assessment: &Assessment) {
             Span::styled("░".repeat(bar - filled), theme::lines()),
             Span::styled(format!("  {number}  "), style).bold(),
             Span::styled(behind(factor), theme::quiet()),
+        ]);
+        lines.push(theme::fit(line, inner.width));
+    }
+    for left in &assessment.left_out {
+        let label = left.measure.label();
+        let line = Line::from(vec![
+            Span::from(format!("Left out: {label}. ")),
+            Span::styled(left.because.as_str(), theme::quiet()),
         ]);
         lines.push(theme::fit(line, inner.width));
     }

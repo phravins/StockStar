@@ -7,6 +7,8 @@ use std::{num::NonZeroU32, time::Duration};
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use reqwest::{Client, Response, StatusCode, Url, header::ACCEPT, redirect::Policy};
 
+use crate::upstox::Token;
+
 const ATTEMPTS: u32 = 4;
 
 /// Names the program and nothing about its user.
@@ -73,9 +75,20 @@ impl Http {
     /// Gives the status and the body. Asks again, waiting longer each time,
     /// while the source is busy or out of reach.
     pub async fn get(&self, url: Url, largest: usize) -> Result<(StatusCode, Vec<u8>), HttpError> {
+        self.get_as(None, url, largest).await
+    }
+
+    /// The same with the token of a user. It goes into a header that is marked
+    /// as secret, and no error holds it.
+    pub async fn get_as(
+        &self,
+        token: Option<&Token>,
+        url: Url,
+        largest: usize,
+    ) -> Result<(StatusCode, Vec<u8>), HttpError> {
         let mut wait = self.first_wait;
         for _ in 1..ATTEMPTS {
-            match self.get_once(url.clone(), largest).await {
+            match self.get_once(token, url.clone(), largest).await {
                 Err(HttpError::Unavailable(_) | HttpError::Network(_)) => {
                     tokio::time::sleep(wait).await;
                 }
@@ -83,12 +96,20 @@ impl Http {
             }
             wait *= 2;
         }
-        self.get_once(url, largest).await
+        self.get_once(token, url, largest).await
     }
 
-    async fn get_once(&self, url: Url, largest: usize) -> Result<(StatusCode, Vec<u8>), HttpError> {
+    async fn get_once(
+        &self,
+        token: Option<&Token>,
+        url: Url,
+        largest: usize,
+    ) -> Result<(StatusCode, Vec<u8>), HttpError> {
         self.limit.until_ready().await;
-        let request = self.client.get(url).header(ACCEPT, "application/json");
+        let mut request = self.client.get(url).header(ACCEPT, "application/json");
+        if let Some(token) = token {
+            request = request.bearer_auth(token.text());
+        }
         let response = request.send().await.map_err(network)?;
         let status = response.status();
         let body = read_body(response, largest).await?;

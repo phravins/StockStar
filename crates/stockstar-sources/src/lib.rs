@@ -2,6 +2,7 @@
 //! plain `stockstar-core` types; none of them writes to the store.
 
 pub mod dolthub;
+pub mod ecb;
 mod http;
 pub mod india;
 mod local_file;

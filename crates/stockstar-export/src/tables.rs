@@ -7,9 +7,7 @@ use rust_decimal::Decimal;
 use stockstar_core::{
     AccountingStandard, Currency, DailyBar, Digits, Figure, Market, Metric, MetricKind, Period,
     PeriodLength, StoredFigure,
-    rating::{
-        Assessment, CheckKind, CheckState, Measure, Reading, Score, Unit, Verdict, since_last_jump,
-    },
+    rating::{Assessment, Measure, Reading, Score, Unit, Verdict, since_last_jump},
 };
 
 use crate::{
@@ -24,6 +22,7 @@ const MILLION: Decimal = Decimal::from_parts(1_000_000, 0, 0, false, 0);
 struct Money {
     currency: Currency,
     size: Decimal,
+    word: &'static str,
     /// For example "₹ crore".
     label: String,
 }
@@ -32,7 +31,8 @@ impl Money {
     /// The currency that most figures have is the one of the company's books.
     fn of(report: &Report) -> Self {
         let mut counts: BTreeMap<String, (usize, Currency)> = BTreeMap::new();
-        for stored in &report.figures {
+        let amounts = report.figures.iter();
+        for stored in amounts.filter(|stored| !stored.figure.metric.kind().is_count()) {
             let currency = stored.figure.currency;
             counts
                 .entry(currency.to_string())
@@ -48,6 +48,7 @@ impl Money {
         Self {
             currency,
             size,
+            word,
             label: format!("{} {word}", sign(currency)),
         }
     }
@@ -113,12 +114,13 @@ pub fn key_numbers(report: &Report) -> Vec<KeyNumber> {
         }
         return numbers;
     };
-    if let Some(value) = market_value(report, assessment) {
+    if let Some(value) = assessment.market_value {
+        let money = Money::of(report);
         add(
             "Market value",
-            Cell::Number(value, 0),
+            Cell::Number(value / money.size, 0),
             price(),
-            "crore, all shares".into(),
+            format!("{}, all shares", money.word),
         );
     }
     let year = assessment
@@ -160,7 +162,7 @@ fn latest_year(report: &Report) -> Vec<(&'static str, Cell, String, String)> {
         metrics.iter().find_map(of)
     };
     let end = long_day(year.end());
-    let word = money.label.rsplit(' ').next().unwrap_or_default();
+    let word = money.word;
     let mut found = Vec::new();
     for (label, metrics) in [
         ("Revenue", &[Metric::Revenue, Metric::InterestEarned][..]),
@@ -193,28 +195,10 @@ fn percent_change(before: Decimal, now: Decimal) -> Option<Decimal> {
     ratio.checked_mul(Decimal::ONE_HUNDRED)
 }
 
-/// In crore, and only when the number of shares has passed its check.
-fn market_value(report: &Report, assessment: &Assessment) -> Option<Decimal> {
-    let shares_fit = |check: &stockstar_core::rating::Check| {
-        check.kind == CheckKind::Shares && check.state == CheckState::Passed
-    };
-    if !assessment.checks.iter().any(shares_fit) {
-        return None;
-    }
-    let of = |metric| {
-        let figures = report.figures.iter().map(|stored| &stored.figure);
-        figures
-            .filter(|figure| figure.metric == metric)
-            .max_by_key(|figure| figure.period.end())
-    };
-    let (paid_up, face) = (of(Metric::PaidUpEquity)?, of(Metric::FaceValue)?);
-    if paid_up.period != face.period {
-        return None;
-    }
-    let shares = paid_up.value.checked_div(face.value)?;
-    shares
-        .checked_mul(report.prices.last()?.close)?
-        .checked_div(CRORE)
+/// How many measures count, if that is not all of them.
+pub fn measures(assessment: &Assessment) -> Option<String> {
+    let (used, all) = assessment.measures();
+    (used < all).then(|| format!("{used} of {all} measures"))
 }
 
 pub fn reading(score: &Score) -> Cell {
@@ -257,6 +241,16 @@ pub fn rating(assessment: &Assessment) -> Table {
                 Cell::text(remark),
             ]));
         }
+        let left_out = assessment.left_out.iter();
+        for left in left_out.filter(|left| left.factor == factor.factor) {
+            rows.push(Row::from(vec![
+                Cell::text(left.measure.label()),
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Text(format!("Left out. {}", left.because)),
+            ]));
+        }
     }
     let mut columns = vec![
         Column::left("Measure"),
@@ -273,7 +267,11 @@ pub fn rating(assessment: &Assessment) -> Table {
     Table {
         title: "How the rating came about",
         digits: Digits::Indian,
-        note: String::new(),
+        note: measures(assessment).map_or(String::new(), |measures| {
+            format!(
+                "The stars come from {measures}. The filings do not state what the others need."
+            )
+        }),
         columns,
         rows,
     }
@@ -332,8 +330,10 @@ impl Statement {
 
     fn has_row_for(self, metric: Metric) -> bool {
         match metric.kind() {
-            MetricKind::Flow | MetricKind::PerShare => self != Self::BalanceSheet,
-            MetricKind::Balance => self == Self::BalanceSheet,
+            MetricKind::Flow | MetricKind::PerShare | MetricKind::AverageCount => {
+                self != Self::BalanceSheet
+            }
+            MetricKind::Balance | MetricKind::Count => self == Self::BalanceSheet,
             // The number of shares and bad loans are stated every quarter.
             MetricKind::EndOfPeriod => self != Self::Years,
         }
@@ -359,6 +359,7 @@ pub fn statement(report: &Report, which: Statement, most: usize) -> Option<Table
         });
         match found {
             None => Cell::Empty,
+            Some(figure) if metric.kind().is_count() => Cell::Number(figure.value / money.size, 2),
             Some(figure) if figure.currency != money.currency => {
                 Cell::text(format!("{} {}", figure.currency, figure.value))
             }
@@ -377,6 +378,8 @@ pub fn statement(report: &Report, which: Statement, most: usize) -> Option<Table
             let mut label = metric.label().to_owned();
             if is_per_share(metric) {
                 label += &format!(" ({})", sign(money.currency));
+            } else if metric.kind().is_count() {
+                label += &format!(" ({})", money.word);
             }
             let mut cells = vec![Cell::Text(label)];
             cells.extend(values);
@@ -575,7 +578,7 @@ pub fn price_checks(report: &Report) -> Option<Table> {
         Market::UnitedStates => rows.push(row(
             "Days compared",
             compared,
-            "as there is no second open source; the prices are not used for ratings".into(),
+            "as there is no second open source to compare them with".into(),
         )),
         Market::India => {
             rows.push(row(
@@ -679,7 +682,10 @@ pub fn filed_values(report: &Report) -> Option<Table> {
             figure.period.start().map_or(Cell::Empty, Cell::Day),
             Cell::Day(figure.period.end()),
             Cell::Number(figure.value, 2),
-            Cell::text(figure.currency.as_str()),
+            Cell::text(match figure.metric.kind().is_count() {
+                true => "shares",
+                false => figure.currency.as_str(),
+            }),
             Cell::text(stored.standard.label()),
             Cell::text(match stored.audited {
                 Some(true) => "yes",
@@ -702,7 +708,7 @@ pub fn filed_values(report: &Report) -> Option<Table> {
             Column::left("From"),
             Column::left("To"),
             Column::right("Amount"),
-            Column::left("Currency"),
+            Column::left("Unit"),
             Column::left("Standard"),
             Column::left("Audited"),
             Column::left("Filed on"),

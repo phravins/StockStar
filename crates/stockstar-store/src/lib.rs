@@ -5,6 +5,7 @@ mod error;
 mod listings;
 mod migrate;
 mod prices;
+mod rates;
 mod read;
 mod watchlist;
 mod write;

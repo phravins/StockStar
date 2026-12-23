@@ -1,3 +1,5 @@
+use stockstar_core::Currency;
+
 use super::*;
 
 const FACTS: &str = include_str!("../../../tests/fixtures/sec_company_facts.json");
@@ -75,6 +77,104 @@ fn reads_one_record_for_each_filing_with_results() {
         .unwrap();
     assert_eq!(eps.currency, Currency::USD);
     assert_eq!(eps.tag, "us-gaap:EarningsPerShareDiluted");
+}
+
+#[test]
+fn the_cover_page_counts_the_shares() {
+    let filings = filings();
+    let year = &filings[1];
+    assert_eq!(year.form.as_deref(), Some("10-K"));
+    let shares = value(year, Metric::SharesOutstanding, "2025-10-17");
+    assert_eq!(shares.unwrap(), "15000000000");
+    let figures = year.figures.iter();
+    let mut counts = figures.filter(|f| f.metric == Metric::SharesOutstanding);
+    assert_eq!(counts.next().unwrap().currency, Currency::NONE);
+}
+
+/// Values of one day in a yearly report, each with its set of tags and unit.
+fn day_report(values: &[(&str, &str, &str, &str)]) -> FilingRecord {
+    let mut sets: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (set, tag, unit, value) in values {
+        let fact = format!(
+            r#""{tag}":{{"units":{{"{unit}":[{{"end":"2024-12-31","val":{value},"accn":"1-25-1","form":"20-F/A","filed":"2025-02-20"}}]}}}}"#
+        );
+        sets.entry(set).or_default().push(fact);
+    }
+    let year = r#""NetIncomeLoss":{"units":{"USD":[{"start":"2024-01-01","end":"2024-12-31","val":5,"accn":"1-25-1","form":"20-F/A","filed":"2025-02-20"}]}}"#;
+    sets.entry("us-gaap").or_default().push(year.into());
+    let sets: Vec<String> = sets
+        .iter()
+        .map(|(set, facts)| format!(r#""{set}":{{{}}}"#, facts.join(",")))
+        .collect();
+    let text = format!(r#"{{"facts":{{{}}}}}"#, sets.join(","));
+    read_as(&text, EntityKind::General).unwrap().remove(0)
+}
+
+const DAY: &str = "2024-12-31";
+
+#[test]
+fn two_counts_of_the_shares_have_to_agree() {
+    let count = |cover: &str, sheet: &str| {
+        let filing = day_report(&[
+            ("dei", "EntityCommonStockSharesOutstanding", "shares", cover),
+            ("us-gaap", "CommonStockSharesOutstanding", "shares", sheet),
+        ]);
+        assert_eq!(filing.form.as_deref(), Some("20-F/A"));
+        value(&filing, Metric::SharesOutstanding, DAY)
+    };
+    assert_eq!(count("1234567", "1234567").unwrap(), "1234567");
+    // The balance sheet counts thousands.
+    assert_eq!(count("1234567", "1235000").unwrap(), "1234567");
+    // One of the two is ten times too small.
+    assert_eq!(count("1234567", "12345670"), None);
+}
+
+#[test]
+fn all_debt_is_one_figure_with_its_tags() {
+    let filing = day_report(&[
+        ("us-gaap", "LongTermDebtNoncurrent", "USD", "80"),
+        ("us-gaap", "LongTermDebtCurrent", "USD", "12"),
+        ("us-gaap", "CommercialPaper", "USD", "8"),
+        ("us-gaap", "LongTermDebt", "USD", "92"),
+    ]);
+    assert_eq!(value(&filing, Metric::Borrowings, DAY).unwrap(), "100");
+    let debt = filing
+        .figures
+        .iter()
+        .find(|f| f.metric == Metric::Borrowings);
+    assert_eq!(
+        debt.unwrap().tag,
+        "us-gaap:LongTermDebtNoncurrent + LongTermDebtCurrent + CommercialPaper"
+    );
+    // What is due within a year is unknown, and never zero.
+    let filing = day_report(&[("us-gaap", "LongTermDebtNoncurrent", "USD", "80")]);
+    assert_eq!(value(&filing, Metric::Borrowings, DAY), None);
+}
+
+#[test]
+fn the_owners_part_is_the_total_without_the_minority() {
+    let total = "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest";
+    let filing = day_report(&[
+        ("us-gaap", total, "USD", "500"),
+        ("us-gaap", "MinorityInterest", "USD", "40"),
+    ]);
+    assert_eq!(value(&filing, Metric::EquityOwners, DAY).unwrap(), "460");
+    let owners = filing
+        .figures
+        .iter()
+        .find(|f| f.metric == Metric::EquityOwners);
+    let tag = &owners.unwrap().tag;
+    assert!(tag.ends_with(" - MinorityInterest"), "{tag}");
+    // Without the minority's part the owners' part is unknown.
+    let filing = day_report(&[("us-gaap", total, "USD", "500")]);
+    assert_eq!(value(&filing, Metric::EquityOwners, DAY), None);
+    // What the company states itself comes first.
+    let filing = day_report(&[
+        ("us-gaap", total, "USD", "500"),
+        ("us-gaap", "MinorityInterest", "USD", "40"),
+        ("us-gaap", "StockholdersEquity", "USD", "455"),
+    ]);
+    assert_eq!(value(&filing, Metric::EquityOwners, DAY).unwrap(), "455");
 }
 
 #[test]

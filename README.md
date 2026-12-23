@@ -29,12 +29,12 @@
 
 ## What it does
 
-- **A dashboard in the terminal** with your watchlist, ratings and price charts, worked with a
-  few keys. Everything is also a command, for scripts.
+- **A dashboard in the terminal** with your watchlist, ratings and price charts, worked with
+  the mouse or a few keys. Everything is also a command, for scripts.
 - **All shares on NSE and BSE** and about 5,700 listed in the United States, with daily
   prices of many years. In India there are prices for 5,538 of 5,587 shares.
-- **Ratings from 1 to 5 stars** for companies in India, from fixed rules that you can
-  [read](docs/analysis.md#the-measures) and with every number behind them.
+- **Ratings from 1 to 5 stars** for companies in India and the United States, from fixed rules
+  that you can [read](docs/analysis.md#the-measures) and with every number behind them.
 - **PDF, Excel and CSV files** about each company.
 - **Numbers that you can trace.** Each one keeps its source. A price that cannot be right is
   held back, and when a figure is missing, StockStar says so and does not guess.
@@ -86,8 +86,9 @@ stockstar export TATASTEEL     # write a PDF, an Excel file and CSV files
 stockstar export US:AAPL       # the same for a company in the United States
 ```
 
-To see stars, a company in India also needs its results. The
-[tutorial](docs/tutorial.md) shows how to add them in a few minutes.
+A company in the United States then has its stars, if its filings hold what a rating needs. A
+company in India also needs its results. The [tutorial](docs/tutorial.md) shows how to add them
+in a few minutes.
 
 The files that `e` and `stockstar export` write:
 
@@ -108,11 +109,10 @@ The files that `e` and `stockstar export` write:
 
 ## Status
 
-Prices, results, rating, export and the dashboard work today. Not done yet: ratings for
-companies in the United States, and shares that are listed only in the UK, the EU or Japan.
-The import of Indian results has been tested
-with made-up files, but not yet with real filings. More under
-[known gaps](docs/data.md#known-gaps).
+Prices, results, rating, export and the dashboard work today. Not done yet: results of companies
+in India without downloading files, and shares that are listed only in the UK, the EU or Japan.
+The import of Indian results has been tested with made-up files, but not yet with real filings.
+More under [known gaps](docs/data.md#known-gaps).
 
 ## Licence
 
