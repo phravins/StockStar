@@ -20,7 +20,8 @@ download() {
         wget -q -O "$2" "$1"
     else
         fail "curl or wget is needed"
-    fi || fail "cannot download $1"
+    fi || fail "cannot download $1
+If a new version has just come out, the program for your system may follow a little later. Then try again."
 }
 
 checksum() {

@@ -49,6 +49,14 @@ jobs:
   installers:
     if: github.ref != 'refs/heads/main'
     uses: ./.github/workflows/build.yml
+    with:
+      mac: false
+
+  installers-mac:
+    if: github.ref != 'refs/heads/main'
+    uses: ./.github/workflows/build.yml
+    with:
+      mac: true
 
   dependencies:
     runs-on: ubuntu-latest
