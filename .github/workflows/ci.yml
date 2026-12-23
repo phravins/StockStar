@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to a branch makes the checks of the older one pointless, and
+# GitHub has few Macs.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
 

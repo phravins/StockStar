@@ -27,6 +27,8 @@ const BEYOND_ANY_EVENT: Decimal = Decimal::from_parts(1000, 0, 0, false, 0);
 /// After a pause of more than a year, this much is enough.
 const FAR: Decimal = Decimal::from_parts(3, 0, 0, false, 0);
 const LONG_PAUSE_DAYS: i32 = 365;
+/// No share in the United States stays without prices for longer than this.
+pub const SYMBOL_PAUSE_DAYS: i32 = 30;
 
 /// Gives the days of `bars` from before the share was listed. They belong to an
 /// older share, often one that used the same symbol. A new share starts on both
@@ -106,6 +108,17 @@ pub fn out_of_place(bars: &[DailyBar], confirmed: &[Date], market: Market) -> Ve
     held
 }
 
+/// The first of these days, which are oldest first, after the last pause that
+/// is long enough for the symbol to have gone to another company.
+///
+/// Exchanges in the United States give symbols away again, and stop the trading
+/// of a share only for a few days. The prices from before belong to another
+/// share: until January 2022 META was a small fund.
+pub fn new_owner_since(days: &[Date]) -> Option<Date> {
+    let pauses = |two: &&[Date]| (two[1] - two[0]).get_days() > SYMBOL_PAUSE_DAYS;
+    days.windows(2).rfind(pauses).map(|two| two[1])
+}
+
 /// The day of the last jump of the price, for whatever reason.
 pub fn last_jump(bars: &[DailyBar]) -> Option<Date> {
     let jump = steps(bars).rfind(|step| step.is_jump(JUMP))?;
@@ -165,6 +178,17 @@ fn jumped_and_back(bar: &DailyBar, factor: Decimal, first: Date, last: Date) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_symbol_can_change_its_owner() {
+        let day = |raw: &str| -> Date { raw.parse().unwrap() };
+        let days = ["2021-05-03", "2021-07-01", "2022-01-28", "2022-06-09"].map(day);
+        assert_eq!(new_owner_since(&days), Some(day("2022-06-09")));
+        assert_eq!(new_owner_since(&days[..2]), Some(day("2021-07-01")));
+        assert_eq!(new_owner_since(&days[3..]), None);
+        let month = ["2022-06-09", "2022-07-09"].map(day);
+        assert_eq!(new_owner_since(&month), None);
+    }
 
     /// Days in a row from 1 April 2025 with these prices, or with a pause of
     /// 100 days at each 0.

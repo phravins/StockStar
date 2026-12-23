@@ -29,6 +29,6 @@ pub use metric::{Metric, MetricKind};
 pub use number::{Digits, group_indian, group_thousands};
 pub use period::{Period, PeriodError, PeriodLength};
 pub use price::{DailyBar, HeldBar, PriceFetch};
-pub use scale::{before_listing, last_jump, out_of_place};
+pub use scale::{SYMBOL_PAUSE_DAYS, before_listing, last_jump, new_owner_since, out_of_place};
 pub use share::{Market, ShareId, ShareIdError};
 pub use text::clean_text;

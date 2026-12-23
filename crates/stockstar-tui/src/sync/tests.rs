@@ -904,6 +904,77 @@ async fn a_split_in_the_united_states_changes_the_whole_history() {
     assert!(now.iter().all(|bar| bar.contains(" 50 ")), "{now:?}");
 }
 
+/// Prices are stored in steps, the newest first.
+#[tokio::test]
+async fn a_long_history_in_the_united_states_comes_in_steps() {
+    let mut desk = Desk::new(&[]).await;
+    let share = "US:EXMPL";
+    desk.us
+        .lock()
+        .unwrap()
+        .extend(steady("2020-06-05", 1826, "100"));
+    let (outcome, text) = desk.fetch_these(&[share], THURSDAY, None).await;
+    assert_eq!(outcome, Outcome::Good, "{text}");
+    let steps: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("older ones follow"))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "EXMPL: the prices from 2023-08-10 on are stored, older ones follow",
+            "EXMPL: the prices from 2021-11-14 on are stored, older ones follow"
+        ]
+    );
+    let history = desk.store.price_history(&share.parse().unwrap());
+    let history = history.unwrap().unwrap();
+    assert_eq!(history.asked_from, day("2020-06-05"));
+    assert_eq!(history.wanted_from, None);
+    // Every weekday, once.
+    assert_eq!(history.days, 1304);
+}
+
+/// META was the symbol of a small fund before a company took it.
+#[tokio::test]
+async fn prices_of_another_owner_of_the_symbol_are_held_back() {
+    let mut desk = Desk::new(&[]).await;
+    let share = "US:EXMPL";
+    let history = |desk: &Desk| {
+        let history = desk.store.price_history(&share.parse().unwrap());
+        history.unwrap().unwrap()
+    };
+    let trade = |desk: &Desk, first: &str, count: i32, close: &str| {
+        let mut us = desk.us.lock().unwrap();
+        us.extend(steady(first, count, close));
+    };
+    trade(&desk, "2025-01-06", 5, "12");
+    trade(&desk, "2025-04-01", 65, "190");
+    let (outcome, text) = desk.fetch_these(&[share], THURSDAY, None).await;
+    assert_eq!(outcome, Outcome::Good, "{text}");
+    assert!(
+        text.contains(
+            "5 days held back, from 2025-01-06: the close of 12 is from before a long pause that \
+             ended on 2025-04-01"
+        ),
+        "{text}"
+    );
+    // Older prices are not even asked for, but the range is complete.
+    assert!(!text.contains("older ones follow"), "{text}");
+    let now = history(&desk);
+    assert_eq!(now.first.unwrap().day, day("2025-04-01"));
+    assert_eq!(now.asked_from, day("2020-06-05"));
+    assert_eq!(now.wanted_from, None);
+
+    // Later the symbol goes to a third company.
+    trade(&desk, "2025-08-01", 8, "7");
+    let later = "2025-08-08T12:00:00Z";
+    let (outcome, text) = desk.fetch_these(&[share], later, None).await;
+    assert_eq!(outcome, Outcome::Good, "{text}");
+    let now = history(&desk);
+    assert_eq!(now.first.unwrap().day, day("2025-08-01"));
+    assert_eq!((now.days, now.wanted_from), (5, None));
+}
+
 /// The free source can be too busy to give all days at once.
 #[tokio::test]
 async fn a_busy_source_in_the_united_states_loses_nothing() {

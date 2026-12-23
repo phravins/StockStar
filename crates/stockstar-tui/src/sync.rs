@@ -97,6 +97,9 @@ pub struct Job {
     share: Listing,
     /// The whole range that will be covered afterwards.
     whole: Range,
+    /// The day from which prices are wanted, if that is before the whole range,
+    /// so that the rest has to follow.
+    wanted_from: Option<Date>,
     /// What to ask for now, which is the whole range or the ends of it.
     ranges: Vec<Range>,
     /// The stored days in these ranges, which must not have changed.
@@ -136,6 +139,7 @@ pub fn plan(store: &Store, share: &Listing, from: Option<Date>, last: Date) -> R
     Ok(Some(Job {
         share: share.clone(),
         whole,
+        wanted_from: None,
         ranges,
         stored,
         oldest: history.and_then(|h| h.first).map(|bar| bar.day),
@@ -329,6 +333,15 @@ fn finish(
         Err(trouble) => {
             totals.failed += 1;
             writeln!(out, "{}: {trouble}", share.symbol)?;
+            let history = store.price_history(&share.id)?;
+            if let Some(part) = history.filter(|history| history.wanted_from.is_some()) {
+                writeln!(
+                    out,
+                    "  the prices from {} on are stored; {}",
+                    part.asked_from,
+                    go_on(share)
+                )?;
+            }
         }
     }
     out.flush()?;
@@ -342,15 +355,20 @@ fn write_result(
     out: &mut impl Write,
 ) -> Result<()> {
     write_state(store, share, out)?;
+    write_odd_days(collected, out)?;
     if collected.update.wanted_from.is_some() {
         writeln!(
             out,
-            "  the source is busy and gave no prices before {}; run `stockstar fetch {}` later \
-             to go on from there",
+            "  the source is busy and gave no prices before {}; {}",
             collected.update.asked_from,
-            share.id.typed(&share.symbol)
+            go_on(share)
         )?;
     }
+    Ok(())
+}
+
+/// What was unusual about the prices that came now.
+fn write_odd_days(collected: &Collected, out: &mut impl Write) -> Result<()> {
     if collected.changed {
         writeln!(
             out,
@@ -384,6 +402,12 @@ fn write_result(
         )?;
     }
     Ok(())
+}
+
+/// How to get the prices that the source did not give this time.
+fn go_on(share: &Listing) -> String {
+    let name = share.id.typed(&share.symbol);
+    format!("run `stockstar fetch {name}` later to go on from there")
 }
 
 fn days(count: usize) -> String {

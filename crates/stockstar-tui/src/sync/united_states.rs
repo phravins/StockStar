@@ -3,6 +3,7 @@
 //! fetched together.
 
 use jiff::civil::Weekday;
+use stockstar_core::{SYMBOL_PAUSE_DAYS, new_owner_since};
 use stockstar_sources::dolthub::MOST_SYMBOLS;
 
 use super::*;
@@ -51,6 +52,7 @@ pub(super) async fn run(
         out.flush()?;
     }
     while !waiting.is_empty() {
+        waiting.iter_mut().for_each(cut);
         waiting.sort_by(|a, b| (&a.ranges, &a.share.id).cmp(&(&b.ranges, &b.share.id)));
         let ranges = waiting[0].ranges.clone();
         let alike = waiting.iter().take(MOST_SYMBOLS);
@@ -74,31 +76,77 @@ pub(super) async fn run(
             }
         }
         for mut job in group {
-            let result = if let Some(error) = &trouble {
-                Err(error.clone().into())
-            } else if let Some((_, _, error)) = gap
+            let of_no_use = gap
                 .as_ref()
-                .filter(|(first, since, _)| !joins(&job, *first, *since))
-            {
-                Err(error.clone().into())
-            } else {
-                let pages = pages.remove(&job.share.id).unwrap_or_default();
-                if job.ranges != [job.whole] && Known::from(&job, &pages).changed {
-                    job.ranges = vec![job.whole];
-                    waiting.push(job);
-                    continue;
+                .filter(|(first, since, _)| !joins(&job, *first, *since));
+            let error = trouble.as_ref().or(of_no_use.map(|(_, _, error)| error));
+            if let Some(error) = error {
+                finish(store, &job.share, Err(error.clone().into()), totals, out)?;
+                continue;
+            }
+            let pages = pages.remove(&job.share.id).unwrap_or_default();
+            let has_changed = Known::from(&job, &pages).changed || is_given_away(&job, &pages);
+            if job.ranges != [job.whole] && has_changed {
+                job.whole.0 = job.wanted_from.take().unwrap_or(job.whole.0);
+                job.ranges = vec![job.whole];
+                waiting.push(job);
+                continue;
+            }
+            if let Some((first, since, _)) = gap {
+                job.start(since);
+                job.wanted_from.get_or_insert(first);
+            }
+            let result = judge(&job, pages);
+            match (result, &gap) {
+                (Ok(step), None) if step.update.wanted_from.is_some() => {
+                    waiting.extend(save_step(store, &job.share, &step, totals, out)?);
                 }
-                let wanted_from = gap.as_ref().map(|(first, _, _)| *first);
-                if let Some((_, since, _)) = gap {
-                    job.whole.0 = since;
-                    job.ranges[0].0 = since;
-                }
-                judge(&job, pages, wanted_from)
-            };
-            finish(store, &job.share, result, totals, out)?;
+                (result, _) => finish(store, &job.share, result, totals, out)?,
+            }
         }
     }
     Ok(())
+}
+
+impl Job {
+    fn start(&mut self, day: Date) {
+        self.whole.0 = day;
+        self.ranges[0].0 = day;
+    }
+}
+
+/// Leaves the oldest days of a long range for later, so that prices are stored
+/// every few minutes and a run that is stopped does not lose all of them. A
+/// history that is replaced has to come as a whole.
+fn cut(job: &mut Job) {
+    let (first, last) = job.ranges[0];
+    let start = last.saturating_sub((DAYS_PER_QUESTION * QUESTIONS_AT_ONCE - 1).days());
+    let is_replaced = job.ranges == [job.whole] && job.oldest.is_some();
+    if first == job.whole.0 && start > first && !is_replaced {
+        job.start(start);
+        job.wanted_from.get_or_insert(first);
+    }
+}
+
+/// Stores the newer prices of a share. Gives what to ask for next.
+fn save_step(
+    store: &mut Store,
+    share: &Listing,
+    step: &Collected,
+    totals: &mut Totals,
+    out: &mut impl Write,
+) -> Result<Option<Job>> {
+    store.add_companies(std::slice::from_ref(share))?;
+    store.save_prices(&share.id, &step.update)?;
+    totals.held += step.held();
+    writeln!(
+        out,
+        "{}: the prices from {} on are stored, older ones follow",
+        share.symbol, step.update.asked_from
+    )?;
+    write_odd_days(step, out)?;
+    out.flush()?;
+    plan(store, share, None, step.update.asked_to)
 }
 
 /// Whether prices that start on `since`, and not on the `first` day that was
@@ -106,6 +154,25 @@ pub(super) async fn run(
 /// and no older ones are lost.
 fn joins(job: &Job, first: Date, since: Date) -> bool {
     first == job.whole.0 && job.oldest.is_none_or(|oldest| since <= oldest)
+}
+
+/// Whether the symbol went to another company after the stored prices.
+fn is_given_away(job: &Job, pages: &[Vec<PriceFetch>]) -> bool {
+    let since = pages
+        .iter()
+        .filter_map(|pages| new_owner_since(&known_days(pages)))
+        .max();
+    since.is_some_and(|since| job.stored.iter().any(|bar| bar.day < since))
+}
+
+/// The days for which the source has prices, good or not, oldest first.
+fn known_days(pages: &[PriceFetch]) -> Vec<Date> {
+    let bars = pages.iter().flat_map(|page| &page.bars).map(|bar| bar.day);
+    let held = pages
+        .iter()
+        .flat_map(|page| &page.held)
+        .map(|held| held.day);
+    BTreeSet::from_iter(bars.chain(held)).into_iter().collect()
 }
 
 fn seconds_for(jobs: &[Job]) -> i32 {
@@ -119,16 +186,36 @@ fn seconds_for(jobs: &[Job]) -> i32 {
         .saturating_mul(SECONDS_PER_QUESTION)
 }
 
-fn judge(
-    job: &Job,
-    mut pages: Vec<Vec<PriceFetch>>,
-    wanted_from: Option<Date>,
-) -> Result<Collected, Trouble> {
+fn judge(job: &Job, mut pages: Vec<Vec<PriceFetch>>) -> Result<Collected, Trouble> {
     let known = Known::from(job, &pages);
     let replace = replaces(job, &job.ranges, &pages)?;
     let (first, last) = job.whole;
     let newest = by_day(&pages).into_keys().next_back();
+    // Everything before the start of this share belongs to another one, so
+    // nothing older is wanted.
+    let oldest_days = pages.first().map_or(Vec::new(), |pages| known_days(pages));
+    let starts_later = |start: &Date| (*start - first).get_days() > SYMBOL_PAUSE_DAYS;
+    let is_whole =
+        new_owner_since(&oldest_days).is_some() || oldest_days.first().is_some_and(starts_later);
+    let wanted_from = job.wanted_from.filter(|_| !is_whole);
+    let first = match job.wanted_from {
+        Some(wanted) if is_whole => wanted,
+        _ => first,
+    };
     for pages in &mut pages {
+        if let Some(start) = new_owner_since(&known_days(pages)) {
+            let mut older = days_of(pages);
+            older.retain(|bar| bar.day < start);
+            let held = older.iter().map(|bar| HeldBar {
+                day: bar.day,
+                reason: format!(
+                    "the close of {} is from before a long pause that ended on {start}, so it can \
+                     belong to another company that had this symbol",
+                    bar.close
+                ),
+            });
+            hold(pages, held.collect());
+        }
         let odd = out_of_place(&days_of(pages), &[], Market::UnitedStates);
         hold(pages, odd);
     }
