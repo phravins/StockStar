@@ -10,34 +10,41 @@ use ratatui::{
 };
 use rust_decimal::Decimal;
 use stockstar_core::{
-    Currency, Market,
-    rating::{Assessment, Verdict},
+    Currency, DailyBar, Market,
+    rating::{Assessment, NO_PRICES, Verdict, since_last_jump},
 };
 
 use super::{
-    company::{Company, Year},
+    Beyond, DOUBLE_CHECK,
+    company::{Company, Year, percent_change},
     theme::{self, Tone, heading, panel, right},
-    words::{behind, points_of, signed, strengths, suggestion, weak_points},
+    today,
+    words::{behind, on_service, points_of, signed, strengths, suggestion, weak_points},
 };
 use crate::{
     commands::rate::measures,
     format::{price, sign},
 };
 
-pub fn draw(frame: &mut Frame, area: Rect, company: &Company) {
-    let [top, rest] = Layout::vertical([Constraint::Length(7), Constraint::Fill(1)]).areas(area);
+/// What is said while the prices are being fetched.
+const ON_THEIR_WAY: &str = "Prices are on their way, the stars follow";
+
+pub fn draw(frame: &mut Frame, area: Rect, company: &Company, beyond: &Beyond) {
+    let more = u16::from(company.has_stars()) + u16::from(beyond.today.is_some());
+    let height = Constraint::Length(7 + more);
+    let [top, rest] = Layout::vertical([height, Constraint::Fill(1)]).areas(area);
     let [left, right] = Layout::horizontal([Constraint::Fill(1); 2]).areas(top);
-    draw_company(frame, left, company);
-    draw_suggestion(frame, right, company);
+    draw_company(frame, left, company, beyond);
+    draw_suggestion(frame, right, company, beyond);
     match &company.assessment {
         Some(assessment) if matches!(assessment.verdict, Verdict::Rated { .. }) => {
             draw_rating(frame, rest, assessment);
         }
-        assessment => draw_unrated(frame, rest, company, assessment.as_ref()),
+        _ => draw_unrated(frame, rest, company, beyond),
     }
 }
 
-fn draw_company(frame: &mut Frame, area: Rect, company: &Company) {
+fn draw_company(frame: &mut Frame, area: Rect, company: &Company, beyond: &Beyond) {
     let share = &company.listing;
     let mut lines = vec![Line::from(company.name().to_owned()).bold()];
     let place = match company.market() {
@@ -50,11 +57,23 @@ fn draw_company(frame: &mut Frame, area: Rect, company: &Company) {
         let basis = company
             .basis
             .map_or(String::new(), |basis| format!("{basis} · "));
-        format!("{basis}{} · {}", stored.standard, stored.figure.currency)
+        let currency = company.currency();
+        let currency = currency.map_or(String::new(), |currency| format!(" · {currency}"));
+        match &company.service {
+            Some(service) => format!("{basis}{}, not official{currency}", service.source),
+            None => format!("{basis}{}{currency}", stored.standard),
+        }
     });
-    let books = books.unwrap_or_else(|| "No results are stored".to_owned());
-    lines.push(Line::styled(books, theme::quiet()));
-    lines.push(price_line(company));
+    let books = books.unwrap_or_else(|| match beyond.results_coming {
+        true => "Results are on their way".to_owned(),
+        false => "No results are stored".to_owned(),
+    });
+    lines.push(theme::fit(Line::styled(books, theme::quiet()), room));
+    lines.push(theme::fit(price_line(company, beyond), room));
+    if let Some((bar, at)) = &beyond.today {
+        let line = today_line(company, bar, &today::as_of(*at));
+        lines.push(theme::fit(line, room));
+    }
     let mut stars = Line::default();
     match company.assessment.as_ref().map(|found| &found.verdict) {
         Some(Verdict::Rated {
@@ -70,12 +89,47 @@ fn draw_company(frame: &mut Frame, area: Rect, company: &Company) {
         _ => stars.push_span(Span::styled("No rating", theme::quiet())),
     }
     lines.push(stars);
+    if company.has_stars() {
+        lines.push(Line::styled(DOUBLE_CHECK, Tone::Bad.style()));
+    }
     let block = panel(heading("Company"));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn price_line(company: &Company) -> Line<'static> {
+/// The price of today so far, with the change from the last close.
+fn today_line(company: &Company, bar: &DailyBar, as_of: &str) -> Line<'static> {
+    let market = company.market();
+    let close = format!("{}{}", sign(market.currency()), price(bar.close, market));
+    let mut line = Line::from(vec![Span::styled("Today ", theme::quiet()), close.into()]);
+    let change = company.bars.last().and_then(|last| {
+        // On the day of a split the two prices are not on one scale.
+        let (_, jump) = since_last_jump(&[last.clone(), bar.clone()], market);
+        match jump {
+            Some(_) => None,
+            None => percent_change(last.close, bar.close),
+        }
+    });
+    if let Some(change) = change {
+        line.push_span(change_span(change));
+    }
+    line.push_span(Span::styled(format!(" {as_of}"), theme::quiet()));
+    line
+}
+
+fn change_span(change: Decimal) -> Span<'static> {
+    let tone = if change.is_sign_negative() {
+        Tone::Bad
+    } else {
+        Tone::Good
+    };
+    Span::styled(format!("  {}", signed(change)), tone.style())
+}
+
+fn price_line(company: &Company, beyond: &Beyond) -> Line<'static> {
     let Some(last) = company.bars.last() else {
+        if beyond.prices_coming {
+            return Line::styled("Prices are on their way", theme::gold());
+        }
         return Line::styled(
             "No prices are stored; press r to fetch them",
             theme::quiet(),
@@ -89,21 +143,28 @@ fn price_line(company: &Company) -> Line<'static> {
         theme::quiet(),
     ));
     if let Some(change) = company.day_change() {
-        let tone = if change.is_sign_negative() {
-            Tone::Bad
-        } else {
-            Tone::Good
-        };
-        line.push_span(Span::styled(format!("  {}", signed(change)), tone.style()));
+        line.push_span(change_span(change));
     }
-    if company.is_stale {
+    if company.is_stale && beyond.prices_coming {
+        line.push_span(Span::styled("  later days follow", theme::gold()));
+    } else if company.is_stale {
         line.push_span(Span::styled("  r fetches later days", theme::gold()));
     }
     line
 }
 
-fn draw_suggestion(frame: &mut Frame, area: Rect, company: &Company) {
+fn draw_suggestion(frame: &mut Frame, area: Rect, company: &Company, beyond: &Beyond) {
+    let is_waiting = beyond.results_coming || beyond.prices_coming;
     let mut lines = match &company.assessment {
+        _ if is_waiting && !company.has_stars() => {
+            let what = match (beyond.prices_coming, beyond.results_coming) {
+                (true, true) => "Prices and results are being fetched.",
+                (true, false) => "The prices are being fetched.",
+                _ => "The results are being fetched.",
+            };
+            let title = "One moment, the stars follow";
+            vec![Line::styled(title, theme::gold()).bold(), what.into()]
+        }
         Some(assessment) => {
             let found = suggestion(assessment);
             vec![
@@ -197,16 +258,20 @@ fn draw_rating(frame: &mut Frame, area: Rect, assessment: &Assessment) {
 
 /// Without a rating there is still something to show: why there is none, and
 /// the results that are stored.
-fn draw_unrated(frame: &mut Frame, area: Rect, company: &Company, assessment: Option<&Assessment>) {
+fn draw_unrated(frame: &mut Frame, area: Rect, company: &Company, beyond: &Beyond) {
     let mut lines = Vec::new();
     if let Some(Assessment {
         verdict: Verdict::NotRated { reasons },
         ..
-    }) = assessment
+    }) = &company.assessment
     {
         for reason in reasons {
-            let mark = Span::styled("- ", Tone::Bad.style());
-            lines.push(Line::from(vec![mark, reason.as_str().into()]));
+            lines.push(if reason == NO_PRICES && beyond.prices_coming {
+                Line::styled(format!("- {ON_THEIR_WAY}"), theme::gold())
+            } else {
+                let mark = Span::styled("- ", Tone::Bad.style());
+                Line::from(vec![mark, reason.as_str().into()])
+            });
         }
     }
     let missing = company
@@ -216,7 +281,11 @@ fn draw_unrated(frame: &mut Frame, area: Rect, company: &Company, assessment: Op
     let missing: Vec<String> = missing
         .map(|(end, _)| end.strftime("%B %Y").to_string())
         .collect();
-    if !missing.is_empty() {
+    if let Some((tone, text)) = on_service(company, beyond) {
+        lines.push(Line::styled(text, tone.style()));
+    }
+    // The official files are not needed when the service has the results.
+    if !missing.is_empty() && company.service.is_none() {
         lines.push(Line::from(vec![
             Span::from("Missing results: ").bold(),
             missing.join(", ").into(),
@@ -231,7 +300,10 @@ fn draw_unrated(frame: &mut Frame, area: Rect, company: &Company, assessment: Op
         return;
     }
     if lines.is_empty() {
-        lines.push(Line::styled("No results are stored", theme::quiet()));
+        lines.push(match beyond.results_coming {
+            true => Line::styled("Results are on their way", theme::gold()),
+            false => Line::styled("No results are stored", theme::quiet()),
+        });
     }
     let height = u16::try_from(lines.len() + 4).unwrap_or(u16::MAX);
     let years = if company.years.is_empty() { 0 } else { 7 };
@@ -277,12 +349,16 @@ fn draw_years(frame: &mut Frame, area: Rect, company: &Company) {
     let (size, unit) = unit(latest.currency);
     let mut header = vec![Cell::from("")];
     header.extend(company.years.iter().map(|year| right(year_name(year))));
+    let earnings = match latest.is_diluted {
+        true => "Diluted EPS",
+        false => "Basic EPS",
+    };
     type Take = fn(&Year) -> Option<Decimal>;
     let kinds: [(String, Take, Decimal, u32); 3] = [
         (format!("Revenue, {unit}"), |year| year.sales, size, 0),
         (format!("Net profit, {unit}"), |year| year.profit, size, 0),
         (
-            format!("Diluted EPS, {}", sign(latest.currency)),
+            format!("{earnings}, {}", sign(latest.currency)),
             |year| year.earnings_per_share,
             Decimal::ONE,
             2,

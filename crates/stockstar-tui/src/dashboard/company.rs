@@ -4,25 +4,25 @@ use std::collections::BTreeSet;
 
 use anyhow::Result;
 use jiff::{Timestamp, civil::Date};
-use rust_decimal::{Decimal, prelude::ToPrimitive};
+use rust_decimal::Decimal;
 use stockstar_core::{
     Basis, Currency, DailyBar, Listing, Market, Metric, Period, PeriodLength, StoredFigure,
-    rating::{Assessment, since_last_jump},
+    rating::{Assessment, Verdict, since_last_jump},
 };
-use stockstar_store::{CompanySummary, PriceHistory, Store, StoredFiling};
+use stockstar_store::{CompanySummary, PriceHistory, Store, StoredFiling, StoredResults};
 
+pub use super::charts::Point;
+use super::charts::points;
 use crate::{
     commands::{
         rate::rate,
-        results::{pages, quarters},
+        results::{FromService, from_service, pages, quarters},
         shares::listing_of,
         show::figures_in_force,
     },
     sync::is_stale,
 };
 
-/// How many closing prices the long average covers.
-const AVERAGE_DAYS: usize = 200;
 /// How many years of results are drawn.
 const YEARS: usize = 5;
 
@@ -34,6 +34,11 @@ pub struct Company {
     /// Whether there are figures on the other basis too.
     pub has_other_basis: bool,
     pub figures: Vec<StoredFigure>,
+    /// The data service that the figures are from, if they are not from
+    /// filings.
+    pub service: Option<StoredResults>,
+    /// How a company in India gets its results from the data service.
+    pub from_service: FromService,
     pub assessment: Option<Assessment>,
     pub history: Option<PriceHistory>,
     /// Whether later prices should be there.
@@ -51,22 +56,14 @@ pub struct Company {
     pub years: Vec<Year>,
 }
 
-/// One day of the charts.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Point {
-    pub close: f64,
-    /// Over 200 days, once there are as many.
-    pub average: Option<f64>,
-    /// The change from the highest close so far, in percent.
-    pub fall: f64,
-}
-
 /// The results of one full year.
 pub struct Year {
     pub period: Period,
     pub sales: Option<Decimal>,
     pub profit: Option<Decimal>,
     pub earnings_per_share: Option<Decimal>,
+    /// Whether they are the diluted or the basic ones.
+    pub is_diluted: bool,
     pub currency: Currency,
 }
 
@@ -81,8 +78,10 @@ impl Company {
         let market = share.market();
         let listing = listing_of(store, &summary)?;
         let found = figures_in_force(store, &summary, basis, None)?;
-        let (basis, figures) = found.unzip();
-        let figures = figures.unwrap_or_default();
+        let (basis, figures, service) = match found {
+            Some(found) => (Some(found.basis), found.figures, found.service),
+            None => (None, Vec::new(), None),
+        };
         let other = match basis {
             Some(Basis::Consolidated) => Some(Basis::Standalone),
             Some(Basis::Standalone) => Some(Basis::Consolidated),
@@ -114,6 +113,8 @@ impl Company {
             points: points(&bars),
             years: years(&figures),
             quarters: needed,
+            service,
+            from_service: from_service(store, &listing, now)?,
             summary,
             listing,
             basis,
@@ -136,6 +137,18 @@ impl Company {
         &self.summary.name
     }
 
+    pub fn has_stars(&self) -> bool {
+        let verdict = self.assessment.as_ref().map(|found| &found.verdict);
+        matches!(verdict, Some(Verdict::Rated { .. }))
+    }
+
+    /// The currency of the books. A number of shares has none.
+    pub fn currency(&self) -> Option<Currency> {
+        let mut amounts = self.figures.iter().map(|stored| &stored.figure);
+        let amount = amounts.find(|figure| !figure.metric.kind().is_count())?;
+        Some(amount.currency)
+    }
+
     /// The change of the last close from the one before, in percent.
     pub fn day_change(&self) -> Option<Decimal> {
         let [.., before, last] = &self.bars[..] else {
@@ -148,32 +161,6 @@ impl Company {
 pub fn percent_change(before: Decimal, now: Decimal) -> Option<Decimal> {
     let ratio = now.checked_div(before)? - Decimal::ONE;
     ratio.checked_mul(Decimal::ONE_HUNDRED)
-}
-
-fn points(bars: &[DailyBar]) -> Vec<Point> {
-    let closes: Vec<f64> = bars
-        .iter()
-        .map(|b| b.close.to_f64().unwrap_or(0.0))
-        .collect();
-    let mut points = Vec::with_capacity(closes.len());
-    let (mut sum, mut peak) = (0.0, f64::MIN);
-    for (index, &close) in closes.iter().enumerate() {
-        sum += close;
-        if let Some(gone) = index.checked_sub(AVERAGE_DAYS) {
-            sum -= closes[gone];
-        }
-        peak = close.max(peak);
-        points.push(Point {
-            close,
-            average: (index + 1 >= AVERAGE_DAYS).then_some(sum / AVERAGE_DAYS as f64),
-            fall: if peak > 0.0 {
-                (close / peak - 1.0) * 100.0
-            } else {
-                0.0
-            },
-        });
-    }
-    points
 }
 
 /// The latest full years with a stored profit or revenue, oldest first.
@@ -196,6 +183,7 @@ fn years(figures: &[StoredFigure]) -> Vec<Year> {
         };
         let sales = find(&[Metric::Revenue, Metric::InterestEarned]);
         let profit = find(&[Metric::NetProfitOwners, Metric::NetProfit]);
+        let earnings = find(&[Metric::DilutedEps, Metric::BasicEps]);
         let Some(first) = sales.or(profit) else {
             continue;
         };
@@ -204,34 +192,10 @@ fn years(figures: &[StoredFigure]) -> Vec<Year> {
             currency: first.currency,
             sales: sales.map(|figure| figure.value),
             profit: profit.map(|figure| figure.value),
-            earnings_per_share: find(&[Metric::DilutedEps]).map(|figure| figure.value),
+            earnings_per_share: earnings.map(|figure| figure.value),
+            is_diluted: earnings.is_none_or(|figure| figure.metric == Metric::DilutedEps),
         });
     }
     found.reverse();
     found
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_average_starts_after_enough_days() {
-        let day = |index: i32| DailyBar {
-            day: Date::constant(2025, 1, 1).saturating_add(jiff::ToSpan::days(index)),
-            open: Decimal::from(index + 1),
-            high: Decimal::from(index + 1),
-            low: Decimal::from(index + 1),
-            close: Decimal::from(index + 1),
-            volume: 1,
-        };
-        let mut bars: Vec<DailyBar> = (0..201).map(day).collect();
-        bars[200].close = Decimal::from(100);
-        let points = points(&bars);
-        assert_eq!(points[198].average, None);
-        // From 1 to 200, and then from 2 to 200 with a 100 at the end.
-        assert_eq!(points[199].average, Some(100.5));
-        assert_eq!(points[200].average, Some(100.995));
-        assert_eq!((points[199].fall, points[200].fall), (0.0, -50.0));
-    }
 }

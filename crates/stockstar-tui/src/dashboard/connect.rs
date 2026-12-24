@@ -1,4 +1,5 @@
-//! The field for the token of Upstox, which opens over any screen.
+//! The fields for the keys to services that need one. They open over any
+//! screen.
 
 use ratatui::{
     Frame,
@@ -6,32 +7,77 @@ use ratatui::{
     layout::Rect,
     style::Stylize,
     text::{Line, Span},
-    widgets::{Clear, Paragraph, Wrap},
+    widgets::{Clear, Paragraph},
 };
-use stockstar_sources::upstox::Token;
+use stockstar_sources::key::{Key, Service};
 
-use super::theme::{self, Tone, heading, panel};
+use super::{
+    mouse::{Spot, Spots},
+    theme::{self, Tone, heading, panel},
+};
 
-/// Where the user makes a token.
-pub const PAGE: &str = "https://account.upstox.com/developer/apps";
-
-/// Many times longer than a token. More than that was pasted by mistake.
+/// Many times longer than a key. More than that was pasted by mistake.
 const LONGEST: usize = 8 * 1024;
+
+/// How many lines there are for one service, and before the first one.
+const LINES: u16 = 4;
+const FIRST: u16 = 2;
 
 #[derive(Default)]
 pub struct Connect {
-    /// What was typed or pasted. The screen shows only how much it is.
-    typed: String,
+    /// What was typed or pasted for each service. The screen shows only how
+    /// much it is.
+    typed: [String; Service::ALL.len()],
+    /// The field that the keys go into.
+    row: usize,
     trouble: Option<&'static str>,
 }
 
-/// Which token is there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which key is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Known {
+    #[default]
     None,
     Saved,
     /// It is in an environment variable, which counts more than the file.
     Set,
+}
+
+impl Known {
+    pub fn of(service: Service) -> Self {
+        match (Key::of_environment(service), Key::of_user(service)) {
+            (Some(_), _) => Self::Set,
+            (None, Some(_)) => Self::Saved,
+            (None, None) => Self::None,
+        }
+    }
+}
+
+/// The keys that are there, in the order of [`Service::ALL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KnownKeys([Known; Service::ALL.len()]);
+
+impl KnownKeys {
+    pub fn of_user() -> Self {
+        Self(Service::ALL.map(Known::of))
+    }
+
+    pub fn get(self, service: Service) -> Known {
+        self.0[place(service)]
+    }
+
+    pub fn set(&mut self, service: Service, known: Known) {
+        self.0[place(service)] = known;
+    }
+
+    pub fn has(self, service: Service) -> bool {
+        self.get(service) != Known::None
+    }
+}
+
+fn place(service: Service) -> usize {
+    let mut all = Service::ALL.iter();
+    all.position(|other| *other == service).unwrap_or(0)
 }
 
 /// What the user wants.
@@ -39,30 +85,52 @@ pub enum Known {
 pub enum Wish {
     Nothing,
     Close,
-    OpenPage,
-    Try(Token),
-    Forget,
+    OpenPage(Service),
+    Try(Service, Key),
+    Forget(Service),
+}
+
+const fn what(service: Service, on_hold: bool) -> &'static str {
+    match service {
+        Service::TwelveData => "prices in the US within seconds",
+        Service::Fincrux if on_hold => "results in India, off until compared",
+        Service::Fincrux => "results of companies on NSE, not official",
+    }
 }
 
 impl Connect {
+    fn service(&self) -> Service {
+        Service::ALL[self.row]
+    }
+
+    /// The keys go into this field now.
+    pub fn pick(&mut self, row: usize) {
+        self.trouble = None;
+        self.row = row.min(Service::ALL.len() - 1);
+    }
+
     pub fn act_on(&mut self, key: KeyCode) -> Wish {
         self.trouble = None;
+        let service = self.service();
+        let typed = &mut self.typed[self.row];
         match key {
-            KeyCode::Char(letter) if self.typed.len() < LONGEST => self.typed.push(letter),
+            KeyCode::Char(letter) if typed.len() < LONGEST => typed.push(letter),
             KeyCode::Backspace => {
-                self.typed.pop();
+                typed.pop();
             }
+            KeyCode::Up => self.pick(self.row.saturating_sub(1)),
+            KeyCode::Down => self.pick(self.row + 1),
             KeyCode::Esc => return Wish::Close,
-            KeyCode::Tab => return Wish::OpenPage,
-            KeyCode::Delete => return Wish::Forget,
-            KeyCode::Enter => match Token::new(&self.typed) {
-                Some(token) => return Wish::Try(token),
-                None if self.typed.trim().is_empty() => {
+            KeyCode::Tab => return Wish::OpenPage(service),
+            KeyCode::Delete => return Wish::Forget(service),
+            KeyCode::Enter => match Key::new(typed) {
+                Some(key) => return Wish::Try(service, key),
+                None if typed.trim().is_empty() => {
                     self.trouble = Some("There is nothing in the field yet");
                 }
                 None => {
-                    self.typed.clear();
-                    self.trouble = Some("That is no token: it has spaces or other odd letters");
+                    typed.clear();
+                    self.trouble = Some("That is no key: it has spaces or other odd letters");
                 }
             },
             _ => {}
@@ -70,47 +138,94 @@ impl Connect {
         Wish::Nothing
     }
 
-    pub fn draw(&self, frame: &mut Frame, area: Rect, known: Known) {
-        let step = |number, text| Line::from(vec![Span::styled(number, theme::gold()), text]);
-        let quiet = |text| Line::styled(text, theme::quiet());
-        let count = self.typed.chars().count();
-        let room = usize::from(area.width.saturating_sub(30));
-        let mut field = Line::from(Span::styled("› ", theme::blue()));
-        field.push_span("•".repeat(count.min(room)));
-        field.push_span(Span::styled("▏", theme::blue()));
-        if count > 0 {
-            field.push_span(Span::styled(format!(" {count} letters"), theme::quiet()));
+    /// `on_hold` tells that results from Fincrux are not used yet.
+    pub fn draw(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        known: KnownKeys,
+        on_hold: bool,
+        spots: &mut Spots,
+    ) {
+        let block = panel(heading("Keys")).border_style(theme::blue());
+        let inner = block.inner(area);
+        let quiet = |text: &'static str| Line::styled(text, theme::quiet());
+        let mut lines = vec![
+            Line::from("With a free key the data comes by itself, and faster.").bold(),
+            Line::default(),
+        ];
+        for (row, service) in Service::ALL.into_iter().enumerate() {
+            let what = what(service, on_hold);
+            lines.extend(self.field(row, what, known.get(service), inner.width));
+            lines.push(Line::default());
+            let top = inner.y + FIRST + LINES * u16::try_from(row).unwrap_or(0);
+            let part = Rect {
+                y: top,
+                height: LINES - 1,
+                ..inner
+            };
+            spots.add(part.intersection(inner), Spot::Field(row));
+            let page = Rect {
+                y: top + LINES - 2,
+                height: 1,
+                ..inner
+            };
+            spots.add(page.intersection(inner), Spot::Page(row));
         }
-        let state = match (self.trouble, known) {
-            (Some(trouble), _) => Line::styled(trouble, Tone::Bad.style()),
-            (None, Known::None) => quiet("No token is saved yet."),
-            (None, Known::Saved) => Line::styled(
-                "A token is saved. A new one replaces it.",
-                Tone::Good.style(),
-            ),
-            (None, Known::Set) => Line::styled(
-                "STOCKSTAR_UPSTOX_TOKEN is set and counts more than a saved token.",
+        lines.push(match self.trouble {
+            Some(trouble) => Line::styled(trouble, Tone::Bad.style()),
+            None => quiet("Copy the key there, paste it with Ctrl+V, press Enter."),
+        });
+        lines.push(quiet("Each is kept in a file of your user here, and sent"));
+        lines.push(quiet("to its own service only."));
+        frame.render_widget(Clear, area);
+        let text = Paragraph::new(lines).block(block.style(theme::page()));
+        frame.render_widget(text, area);
+    }
+
+    /// The three lines of one service.
+    fn field(
+        &self,
+        row: usize,
+        what: &'static str,
+        known: Known,
+        width: u16,
+    ) -> [Line<'static>; 3] {
+        let service = Service::ALL[row];
+        let is_picked = row == self.row;
+        let name = Span::from(format!("{:<13}", service.name()));
+        let name = if is_picked {
+            name.bold().style(theme::blue())
+        } else {
+            name.bold()
+        };
+        let title = Line::from(vec![name, Span::styled(what, theme::quiet())]);
+        let count = self.typed[row].chars().count();
+        let room = usize::from(width.saturating_sub(20));
+        let mut field = Line::from(Span::styled(
+            if is_picked { "› " } else { "  " },
+            theme::blue(),
+        ));
+        field.push_span("•".repeat(count.min(room)));
+        if is_picked {
+            field.push_span(Span::styled("▏", theme::blue()));
+        }
+        field.push_span(match (count, known) {
+            (0, Known::None) => Span::styled("no key yet", theme::quiet()),
+            (0, Known::Saved) => {
+                Span::styled("a key is saved; a new one replaces it", Tone::Good.style())
+            }
+            (0, Known::Set) => Span::styled(
+                format!("set by {}", service.variable()),
                 Tone::Middling.style(),
             ),
-        };
-        let lines = vec![
-            Line::from("Upstox has results of companies in India, for a free token.").bold(),
-            quiet("StockStar does not use them yet: their numbers are checked first."),
-            step("1  ", "Tab opens the page of Upstox; log in there".into()),
-            step(
-                "2  ",
-                "Open Analytics, choose Generate Token and copy it".into(),
-            ),
-            step("3  ", "Paste it here with Ctrl+V and press Enter".into()),
-            Line::default(),
-            field,
-            Line::default(),
-            state,
-            quiet("Kept in a file of your user here, and sent to Upstox only."),
-        ];
-        let block = panel(heading("Connect Upstox")).border_style(theme::blue());
-        frame.render_widget(Clear, area);
-        let text = Paragraph::new(lines).wrap(Wrap { trim: true });
-        frame.render_widget(text.block(block.style(theme::page())), area);
+            (count, _) => Span::styled(format!(" {count} letters"), theme::quiet()),
+        });
+        let page = service.page().trim_start_matches("https://");
+        let page = Line::from(vec![
+            Span::styled("  Get it free at ", theme::quiet()),
+            Span::from(page).underlined(),
+        ]);
+        [title, field, page]
     }
 }

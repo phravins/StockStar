@@ -103,7 +103,9 @@ fn gather(
 ) -> Result<Report> {
     let share = &company.share;
     let listing = listing_of(store, company)?;
-    let (basis, figures) = figures_in_force(store, company, args.basis, None)?.unzip();
+    let found = figures_in_force(store, company, args.basis, None)?;
+    let service = found.as_ref().and_then(|found| found.asked());
+    let (basis, figures) = found.map(|found| (found.basis, found.figures)).unzip();
     let assessment = rate(store, company, args.basis, now)?.map(|(_, assessment)| assessment);
     let quality = store.price_history(share)?.map(|history| PriceQuality {
         asked: Some((history.asked_from, history.asked_to)),
@@ -111,6 +113,7 @@ fn gather(
         missing_days: history.missing_days,
         held: history.held,
         disputed: history.disputed,
+        source: history.source,
     });
     Ok(Report {
         name: company.name.clone(),
@@ -120,9 +123,10 @@ fn gather(
         made: to_india_time(now).date(),
         basis,
         figures: figures.unwrap_or_default(),
+        service: service.map(|service| service.name),
         newer: company.newer.clone(),
         prices: store.prices_since(share, Date::MIN)?,
-        bse_closes: store.other_closes(share)?,
+        other_closes: store.other_closes(share)?,
         quality: quality.unwrap_or_default(),
         assessment,
     })

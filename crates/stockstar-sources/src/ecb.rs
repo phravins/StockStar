@@ -10,7 +10,7 @@ use stockstar_core::{Currency, EuroRate, RateFetch, parse_date};
 use thiserror::Error;
 
 use crate::{
-    http::{Http, HttpError, Pace},
+    http::{Http, HttpError, Pace, USUAL_TRIES},
     local_file::sha256_hex,
     xbrl::{Node, visit_children},
 };
@@ -60,6 +60,8 @@ impl Ecb {
             at_once: NonZeroU32::MIN,
             timeout: Duration::from_secs(30),
             first_wait: Duration::from_secs(1),
+            tries: USUAL_TRIES,
+            limit_is_an_answer: false,
         };
         Self::connect(HOME, &pace)
     }

@@ -1,13 +1,13 @@
 use std::{num::NonZeroU32, time::Duration};
 
 use jiff::{Timestamp, ToSpan, civil::Date};
-use reqwest::{StatusCode, Url};
+use reqwest::Url;
 use serde::Deserialize;
-use stockstar_core::{Isin, Listing, PriceFetch, SourceKind, clean_text};
+use stockstar_core::{DailyBar, Isin, Listing, PriceFetch, SourceKind, clean_text};
 
-use super::{Token, UpstoxError, candles::Candles, shares};
+use super::{UpstoxError, candles::Candles, shares};
 use crate::{
-    http::{Http, Pace, json_place},
+    http::{Http, Pace, USUAL_TRIES, json_place},
     local_file::sha256_hex,
 };
 
@@ -31,9 +31,6 @@ const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 /// Many times larger than a packed list of shares.
 const MAX_LIST_BYTES: usize = 64 * 1024 * 1024;
 
-/// The share whose profile is asked for to try a token. Any other would do.
-const WELL_KNOWN: &str = "INE002A01018";
-
 /// What Upstox answers for an ISIN that it does not list.
 const UNKNOWN_SHARE: &str = "UDAPI100011";
 
@@ -44,13 +41,22 @@ pub struct Upstox {
     base: Url,
     lists: Url,
     fewest_shares: usize,
-    token: Option<Token>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exchange {
     Nse,
     Bse,
+}
+
+impl Exchange {
+    /// The name of a share at Upstox. %7C is a "|".
+    fn key(self, isin: &Isin) -> String {
+        match self {
+            Self::Nse => format!("NSE_EQ%7C{isin}"),
+            Self::Bse => format!("BSE_EQ%7C{isin}"),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -77,6 +83,8 @@ impl Upstox {
             at_once: AT_ONCE,
             timeout: Duration::from_secs(60),
             first_wait: Duration::from_secs(1),
+            tries: USUAL_TRIES,
+            limit_is_an_answer: false,
         };
         let mut upstox = Self::connect(API, LISTS, &pace)?;
         upstox.fewest_shares = FEWEST_SHARES;
@@ -97,30 +105,7 @@ impl Upstox {
             base,
             lists: parse(lists)?,
             fewest_shares: 0,
-            token: None,
         })
-    }
-
-    /// With a token, results can be asked for. Prices are always asked for
-    /// without it.
-    pub fn with_token(self, token: Option<Token>) -> Self {
-        Self { token, ..self }
-    }
-
-    pub fn has_token(&self) -> bool {
-        self.token.is_some()
-    }
-
-    /// Tells whether Upstox accepts the token.
-    pub async fn try_token(&self) -> Result<(), UpstoxError> {
-        self.about(WELL_KNOWN, "profile").await.map(|_| ())
-    }
-
-    /// One answer about the results of a company, as it came.
-    pub async fn about(&self, isin: &str, what: &str) -> Result<Vec<u8>, UpstoxError> {
-        let token = self.token.as_ref().ok_or(UpstoxError::NoToken)?;
-        let url = join(&self.base, &format!("/v2/fundamentals/{isin}/{what}"))?;
-        self.get_as(Some(token), url, MAX_RESPONSE_BYTES).await
     }
 
     /// Every ordinary share on NSE and BSE.
@@ -159,12 +144,33 @@ impl Upstox {
         first: Date,
         last: Date,
     ) -> Result<Vec<PriceFetch>, UpstoxError> {
-        // %7C is a "|".
-        let (key, source) = match exchange {
-            Exchange::Nse => (format!("NSE_EQ%7C{isin}"), SourceKind::UpstoxApi),
-            Exchange::Bse => (format!("BSE_EQ%7C{isin}"), SourceKind::UpstoxBse),
+        let source = match exchange {
+            Exchange::Nse => SourceKind::UpstoxApi,
+            Exchange::Bse => SourceKind::UpstoxBse,
         };
-        self.daily(&key, source, first, last).await
+        self.daily(&exchange.key(isin), source, first, last).await
+    }
+
+    /// The prices of `today` so far, which can still change. There are none on
+    /// a holiday and before the market opens.
+    pub async fn today(
+        &self,
+        exchange: Exchange,
+        isin: &Isin,
+        today: Date,
+    ) -> Result<Option<DailyBar>, UpstoxError> {
+        let path = format!(
+            "/v3/historical-candle/intraday/{}/days/1",
+            exchange.key(isin)
+        );
+        let body = self
+            .get(join(&self.base, &path)?, MAX_RESPONSE_BYTES)
+            .await?;
+        let candles: Success<Candles> =
+            serde_json::from_slice(&body).map_err(|e| UpstoxError::BadResponse(json_place(&e)))?;
+        // Outside of the hours of trading it gives the day before.
+        let (bars, _) = candles.data.into_bars(Date::MIN, today)?;
+        Ok(bars.into_iter().find(|bar| bar.day == today))
     }
 
     async fn daily(
@@ -212,21 +218,9 @@ impl Upstox {
     }
 
     async fn get(&self, url: Url, largest: usize) -> Result<Vec<u8>, UpstoxError> {
-        self.get_as(None, url, largest).await
-    }
-
-    async fn get_as(
-        &self,
-        token: Option<&Token>,
-        url: Url,
-        largest: usize,
-    ) -> Result<Vec<u8>, UpstoxError> {
-        let (status, body) = self.http.get_as(token, url, largest).await?;
+        let (status, body) = self.http.get(url, largest).await?;
         if status.is_success() {
             return Ok(body);
-        }
-        if status == StatusCode::UNAUTHORIZED && token.is_some() {
-            return Err(UpstoxError::BadToken);
         }
         let failure = serde_json::from_slice::<Failure>(&body).ok();
         match failure.and_then(|failure| failure.errors.into_iter().next()) {

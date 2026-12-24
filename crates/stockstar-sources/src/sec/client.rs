@@ -10,7 +10,7 @@ use super::{
     facts::{self, Owner},
     tags::kind,
 };
-use crate::http::{Http, HttpError, Pace, json_place};
+use crate::http::{Http, HttpError, Pace, USUAL_TRIES, json_place};
 
 const DATA: &str = "https://data.sec.gov";
 
@@ -123,6 +123,8 @@ impl Sec {
             at_once: NonZeroU32::MIN,
             timeout: Duration::from_secs(120),
             first_wait: Duration::from_secs(1),
+            tries: USUAL_TRIES,
+            limit_is_an_answer: false,
         };
         Self::connect(DATA, &pace)
     }

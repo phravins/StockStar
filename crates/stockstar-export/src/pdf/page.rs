@@ -20,6 +20,7 @@ pub const LINE: Rgb = (224, 224, 224);
 pub const BLUE: Rgb = (37, 125, 224);
 pub const ORANGE: Rgb = (244, 114, 48);
 pub const YELLOW: Rgb = (242, 166, 0);
+pub const RED: Rgb = (192, 40, 30);
 
 const TEXT: f32 = 8.5;
 const SMALLEST: f32 = 3.0;

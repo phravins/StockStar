@@ -1,5 +1,6 @@
 //! One made-up company, changed a little in each test.
 
+mod collected;
 mod united_states;
 
 use jiff::{
@@ -39,6 +40,7 @@ struct Case {
     prices_to: Option<Date>,
     rescaled_on: Option<Date>,
     today: Date,
+    service: Option<Service>,
 }
 
 impl Case {
@@ -60,6 +62,7 @@ impl Case {
             prices_to: Some(date("2026-12-22")),
             rescaled_on: None,
             today: date("2026-12-23"),
+            service: None,
         };
         for (year, profit) in YEARS.iter().zip(["460", "400", "300", "250", "200"]) {
             case.set(NetProfitOwners, year, profit);
@@ -175,6 +178,7 @@ impl Case {
             rescaled_on: self.rescaled_on,
             today: self.today,
             us: None,
+            service: self.service,
         })
     }
 

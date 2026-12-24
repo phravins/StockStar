@@ -142,7 +142,8 @@ impl<'a> Facts<'a> {
             Measure::ProfitGrowth => self.profit_growth(),
             Measure::ReturnOnEquity => {
                 let year = self.latest_year()?;
-                part_of_equity(self.profit(year)?.into(), self.equity(year.end())?, percent)
+                let profit = self.profit_on_equity(year)?;
+                part_of_equity(profit.into(), self.equity(year.end())?, percent)
             }
             Measure::CashBehindProfit => self.cash_behind_profit(),
             Measure::LossYears => self.loss_years(),
@@ -150,13 +151,23 @@ impl<'a> Facts<'a> {
             Measure::NetBadLoans => self.net_bad_loans(),
             Measure::EquityToAssets => {
                 let day = self.latest_year()?.end();
+                if let Some(service) = self.evidence.service {
+                    return Err(format!(
+                        "The total assets that {} gives are not exact, so the equity cannot be set \
+                         against them; this needs the results that the company has filed",
+                        service.name
+                    ));
+                }
                 let assets = self.figure(Metric::TotalAssets, Period::Instant(day))?;
                 let share = self.equity(day)?.with(assets.into(), percent)?;
                 Ok(Traced::new(Reading::Value(share.value), share.from))
             }
             Measure::LargestFall => self.largest_fall(),
             Measure::PriceToEarnings => {
-                self.latest_year()?;
+                let year = self.latest_year()?;
+                if self.is_collected() {
+                    return self.price_to_earnings_per_share(year);
+                }
                 self.price_to(self.profit_for_shares()?.into(), NO_PROFIT)
             }
             Measure::PriceToBook => {
@@ -346,6 +357,22 @@ impl<'a> Facts<'a> {
         } else {
             let times = value.with(amount, Decimal::checked_div)?;
             Traced::new(Reading::Value(times.value), times.from)
+        };
+        traced.closes = vec![last];
+        Ok(traced)
+    }
+
+    /// For results that do not state the profit of the owners. The earnings per
+    /// share are there only if the number of shares is still about the same.
+    fn price_to_earnings_per_share(&self, year: Period) -> Found<Traced<'a>> {
+        let last = self.last_bar()?;
+        let per_share = self.figure(Metric::BasicEps, year)?;
+        let mut traced = match per_share.figure.value {
+            value if value <= Decimal::ZERO => Traced::new(NO_PROFIT, vec![per_share]),
+            value => {
+                let times = fits(last.close.checked_div(value))?;
+                Traced::new(Reading::Value(times), vec![per_share])
+            }
         };
         traced.closes = vec![last];
         Ok(traced)

@@ -18,7 +18,7 @@ use ratatui::{
     layout::{Position, Rect},
 };
 
-use super::Screen;
+use super::{Screen, charts};
 
 /// Two clicks on the same row within this time open it.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
@@ -36,8 +36,14 @@ pub enum Spot {
     Folder,
     /// A row of the list on this screen.
     Row(usize),
-    /// The lines of a chart over time.
+    /// The field for the key of a service.
+    Field(usize),
+    /// The address where that key is to be had.
+    Page(usize),
+    /// The chart of the price.
     Chart,
+    /// The name of a range above it.
+    Range(charts::Range),
     /// Covers what is behind it.
     Cover,
 }

@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 
 use super::splits::{self, Split};
 use crate::{
-    http::{Http, HttpError, Pace, json_place},
+    http::{Http, HttpError, Pace, USUAL_TRIES, json_place},
     local_file::sha256_hex,
 };
 
@@ -162,6 +162,8 @@ impl DoltHub {
             at_once: NonZeroU32::MIN,
             timeout: Duration::from_secs(90),
             first_wait: Duration::from_secs(2),
+            tries: USUAL_TRIES,
+            limit_is_an_answer: false,
         };
         Self::connect(API, &pace)
     }

@@ -483,7 +483,7 @@ pub fn price_years(report: &Report) -> Option<Table> {
 pub fn daily_prices(report: &Report, most: usize) -> Option<Table> {
     let bars = &report.prices;
     let last = bars.last()?;
-    let has_bse = !report.bse_closes.is_empty();
+    let has_other = !report.other_closes.is_empty();
     let start = bars.len().saturating_sub(most);
     let rows = (start..bars.len()).rev().map(|index| {
         let bar = &bars[index];
@@ -498,8 +498,8 @@ pub fn daily_prices(report: &Report, most: usize) -> Option<Table> {
             change.map_or(Cell::Empty, Cell::Percent),
             Cell::Count(bar.volume),
         ];
-        if has_bse {
-            let there = report.bse_closes.get(&bar.day);
+        if has_other {
+            let there = report.other_closes.get(&bar.day);
             cells.push(there.map_or(Cell::Empty, |close| Cell::Number(*close, 2)));
         }
         Row::from(cells)
@@ -513,8 +513,9 @@ pub fn daily_prices(report: &Report, most: usize) -> Option<Table> {
         Column::right("Change"),
         Column::right("Volume"),
     ];
-    if has_bse {
-        columns.push(Column::right("Close on BSE"));
+    if has_other {
+        let [_, there] = report.places();
+        columns.push(Column::right(format!("Close on {there}")));
     }
     Some(Table {
         title: "Daily prices",
@@ -575,11 +576,23 @@ pub fn price_checks(report: &Report) -> Option<Table> {
     ];
     let compared = Cell::Count(u64::from(quality.compared_days));
     match report.market() {
-        Market::UnitedStates => rows.push(row(
+        Market::UnitedStates if quality.compared_days == 0 => rows.push(row(
             "Days compared",
             compared,
-            "as there is no second open source to compare them with".into(),
+            "as no second source has given its prices".into(),
         )),
+        Market::UnitedStates => rows.extend([
+            row(
+                "Days compared",
+                compared,
+                "that also have a price on DoltHub".into(),
+            ),
+            row(
+                "Days far apart",
+                count(quality.disputed.len()),
+                "by more than 1%, with no sign of which one is right; they are kept".into(),
+            ),
+        ]),
         Market::India => {
             rows.push(row(
                 "Days compared",
@@ -632,20 +645,21 @@ pub fn price_checks(report: &Report) -> Option<Table> {
     })
 }
 
-/// The days that were held back or are far from the price on BSE.
+/// The days that were held back or are far from the price of the second source.
 pub fn doubtful_days(report: &Report) -> Option<Table> {
+    let [first, second] = report.places();
     let held = report
         .quality
         .held
         .iter()
         .map(|held| (held.day, "held back", held.reason.clone()));
     let disputed = report.quality.disputed.iter().map(|day| {
-        let here = Cell::Number(day.close, 2).to_text(Digits::Indian);
-        let there = Cell::Number(day.other_close, 2).to_text(Digits::Indian);
+        let here = Cell::Number(day.close, 2).to_text(report.digits());
+        let there = Cell::Number(day.other_close, 2).to_text(report.digits());
         (
             day.day,
             "kept",
-            format!("the close is {here} on NSE and {there} on BSE"),
+            format!("the close is {here} on {first} and {there} on {second}"),
         )
     });
     let mut days: Vec<_> = held.chain(disputed).collect();
@@ -702,7 +716,12 @@ pub fn filed_values(report: &Report) -> Option<Table> {
     Some(Table {
         title: "Filed values",
         digits: report.digits(),
-        note: "The exact amounts from the filings, in full units.".into(),
+        note: match report.service {
+            Some(name) => format!(
+                "In full units, as {name} gave them. It is a data service; these are not the official filings."
+            ),
+            None => "The exact amounts from the filings, in full units.".into(),
+        },
         columns: vec![
             Column::left("Figure"),
             Column::left("From"),
@@ -711,7 +730,7 @@ pub fn filed_values(report: &Report) -> Option<Table> {
             Column::left("Unit"),
             Column::left("Standard"),
             Column::left("Audited"),
-            Column::left("Filed on"),
+            Column::left(known_since(report)),
             Column::right("Version"),
             Column::left("Tag"),
             Column::left("File"),
@@ -719,6 +738,14 @@ pub fn filed_values(report: &Report) -> Option<Table> {
         ],
         rows: figures.iter().map(row).collect(),
     })
+}
+
+/// The title of the day on which a figure came out.
+fn known_since(report: &Report) -> &'static str {
+    match report.service {
+        Some(_) => "Fetched on",
+        None => "Filed on",
+    }
 }
 
 /// The files behind the figures, the latest first.
@@ -751,7 +778,7 @@ pub fn sources(report: &Report) -> Option<Table> {
         digits: report.digits(),
         note: String::new(),
         columns: vec![
-            Column::left("Filed on"),
+            Column::left(known_since(report)),
             Column::left("Standard"),
             Column::right("Version"),
             Column::long("File"),

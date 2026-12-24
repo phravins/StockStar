@@ -87,6 +87,7 @@ fn report(name: &str, scale: Decimal) -> Report {
         rescaled_on: None,
         today: last.tomorrow().unwrap(),
         us: None,
+        service: None,
     });
     let held = (1..=40).map(|day| HeldBar {
         day: last.saturating_sub(day.days()),
@@ -100,8 +101,10 @@ fn report(name: &str, scale: Decimal) -> Report {
         made: last.tomorrow().unwrap(),
         basis: Some(Basis::Consolidated),
         figures,
+        service: None,
         newer: None,
         quality: PriceQuality {
+            source: Some(SourceKind::UpstoxApi),
             asked: Some((prices[0].day, last)),
             compared_days: 2_400,
             missing_days: 3,
@@ -113,7 +116,7 @@ fn report(name: &str, scale: Decimal) -> Report {
             }],
         },
         // The first days are not on BSE.
-        bse_closes: prices[40..]
+        other_closes: prices[40..]
             .iter()
             .map(|bar| (bar.day, bar.close + number("0.35")))
             .collect(),
@@ -134,7 +137,7 @@ fn foreign(scale: Decimal) -> Report {
         symbol: "EXMPL".into(),
         share: "US:EXMPL".parse().unwrap(),
         traded_on: "NYSE".into(),
-        bse_closes: BTreeMap::new(),
+        other_closes: BTreeMap::new(),
         assessment: None,
         ..report
     }
@@ -146,7 +149,7 @@ fn empty() -> Report {
         figures: Vec::new(),
         newer: None,
         prices: Vec::new(),
-        bse_closes: BTreeMap::new(),
+        other_closes: BTreeMap::new(),
         quality: PriceQuality::default(),
         assessment: None,
         ..report("Example Limited", Decimal::ONE)
@@ -209,7 +212,7 @@ fn the_workbook_holds_the_same_numbers() {
             assert_eq!(*cell, Data::Float(price.to_f64().unwrap()));
         }
         assert_eq!(row[6], Data::Float(bar.volume as f64));
-        let on_bse = report.bse_closes.get(&bar.day);
+        let on_bse = report.other_closes.get(&bar.day);
         let on_bse = on_bse.map_or(Data::Empty, |close| Data::Float(close.to_f64().unwrap()));
         assert_eq!(row[7], on_bse);
     }
@@ -221,6 +224,42 @@ fn the_workbook_holds_the_same_numbers() {
         .map(|stored| Data::Float(stored.figure.value.to_f64().unwrap()))
         .collect();
     assert_eq!(amounts, filed);
+}
+
+/// The red line, and where results come from that are not from filings.
+#[test]
+fn every_rating_asks_to_check_it_and_names_a_data_service() {
+    let summary = |report: &Report| {
+        let mut book = Xlsx::new(Cursor::new(workbook(report).unwrap())).unwrap();
+        let sheet = book.worksheet_range("Summary").unwrap();
+        let cells = sheet.cells().map(|(_, _, cell)| cell.to_string());
+        cells.collect::<Vec<_>>().join("\n")
+    };
+    let mut rated = report("Example Industries Limited", Decimal::ONE);
+    assert_eq!(rated.notice(), None);
+    rated.assessment.as_mut().unwrap().verdict = Verdict::Rated {
+        points: number("3.7"),
+        stars: 4,
+        capped: false,
+    };
+    assert_eq!(rated.notice(), Some(DOUBLE_CHECK));
+    let text = summary(&rated);
+    assert!(text.contains("Double-check before you invest."), "{text}");
+    assert!(!text.contains("Fincrux"), "{text}");
+    rated.service = Some("Fincrux");
+    rated.figures.iter_mut().for_each(|stored| {
+        stored.file_name = "EXAMPLE consolidated".into();
+        stored.filed.origin = DateOrigin::Fetched;
+    });
+    let text = summary(&rated);
+    assert!(
+        text.contains("Fincrux, a data service, not the official"),
+        "{text}"
+    );
+    pdf::check_layout(&rated);
+    // Without stars there is nothing to be careful with.
+    assert_eq!(empty().notice(), None);
+    assert!(!summary(&empty()).contains("Double-check"));
 }
 
 #[test]
@@ -241,7 +280,7 @@ fn csv_files_hold_the_exact_values() {
         assert_eq!(row[0], bar.day.to_string());
         assert_eq!(number(&row[4]), bar.close);
         assert_eq!(row[6], bar.volume.to_string());
-        let on_bse = report.bse_closes.get(&bar.day);
+        let on_bse = report.other_closes.get(&bar.day);
         assert_eq!(row[7].parse().ok(), on_bse.copied());
     }
     for (row, stored) in rows(1).iter().zip(&report.figures) {

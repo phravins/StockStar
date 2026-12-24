@@ -3,7 +3,15 @@ use std::{io::Write, sync::Arc};
 use anyhow::{Result, bail, ensure};
 use jiff::{Timestamp, civil::Date};
 use stockstar_core::{Listing, Market, SourceKind};
-use stockstar_sources::{dolthub::DoltHub, ecb::Ecb, sec::Sec, upstox::Upstox};
+use stockstar_sources::{
+    dolthub::DoltHub,
+    ecb::Ecb,
+    fincrux::Fincrux,
+    key::{Key, Service},
+    sec::Sec,
+    twelvedata::TwelveData,
+    upstox::Upstox,
+};
 use stockstar_store::Store;
 
 use super::{
@@ -20,6 +28,9 @@ use crate::{
 /// All services that data comes from.
 pub struct Sources {
     pub upstox: Upstox,
+    /// These two need a key of the user.
+    pub twelvedata: Option<TwelveData>,
+    pub fincrux: Option<Fincrux>,
     pub dolthub: DoltHub,
     pub sec: Sec,
     pub ecb: Ecb,
@@ -27,8 +38,14 @@ pub struct Sources {
 
 impl Sources {
     pub fn new() -> Result<Self> {
+        let key = Key::of_user;
         Ok(Self {
             upstox: Upstox::new()?,
+            twelvedata: key(Service::TwelveData).map(TwelveData::new).transpose()?,
+            fincrux: key(Service::Fincrux)
+                .filter(|_| results::USES_FINCRUX)
+                .map(Fincrux::new)
+                .transpose()?,
             dolthub: DoltHub::new()?,
             sec: Sec::new()?,
             ecb: Ecb::new()?,
@@ -36,6 +53,7 @@ impl Sources {
     }
 }
 
+/// Brings the results and the prices of these shares up to date.
 pub async fn fetch(
     store: &mut Store,
     sources: Sources,
@@ -60,26 +78,47 @@ pub async fn fetch(
             shares.push(listing_of(store, &company)?);
         }
     }
-    if all {
-        shares.extend(store.listings(Market::India)?);
-    }
     ensure!(
-        !shares.is_empty(),
+        all || !shares.is_empty(),
         "name one or more shares, for example `stockstar fetch TCS AAPL`, or use --all"
     );
-    shares.sort_by(|a, b| a.symbol.cmp(&b.symbol));
-    shares.dedup_by(|a, b| a.id == b.id);
-    let mut filed = results::from_sec(store, &sources.sec, &shares, out).await?;
-    if results::need_rates(store, &shares)? {
-        let rates = results::fetch_rates(store, &sources.ecb, out).await?;
-        filed = if filed == Outcome::Good { rates } else { filed };
+    in_order(&mut shares);
+    // The few requests for results in India are not for shares that nobody
+    // named.
+    let filed = results::fetch(store, &sources, &shares, now, out).await?;
+    if all {
+        shares.extend(store.listings(Market::India)?);
+        in_order(&mut shares);
     }
+    let fetched = fetch_prices(store, sources, &shares, all, from, now, out).await?;
+    Ok(if filed == Outcome::Good {
+        fetched
+    } else {
+        filed
+    })
+}
 
+fn in_order(shares: &mut Vec<Listing>) {
+    shares.sort_by(|a, b| (&a.symbol, &a.id).cmp(&(&b.symbol, &b.id)));
+    shares.dedup_by(|a, b| a.id == b.id);
+}
+
+/// Fetches the prices of the days that are missing.
+pub async fn fetch_prices(
+    store: &mut Store,
+    sources: Sources,
+    shares: &[Listing],
+    all: bool,
+    from: Option<Date>,
+    now: Timestamp,
+    out: &mut impl Write,
+) -> Result<Outcome> {
+    let with_key = sources.twelvedata.is_some();
     let mut jobs = Vec::new();
     let mut complete = 0;
-    for share in &shares {
+    for share in shares {
         let last = sync::last_complete_day(share.id.market(), now);
-        match sync::plan(store, share, from, last)? {
+        match sync::plan(store, share, from, last, with_key)? {
             Some(job) => jobs.push(job),
             None if all => complete += 1,
             None => sync::write_state(store, share, out)?,
@@ -90,14 +129,10 @@ pub async fn fetch(
     }
     let desks = Desks {
         upstox: Arc::new(sources.upstox),
+        twelvedata: sources.twelvedata,
         dolthub: sources.dolthub,
     };
-    let fetched = sync::run(store, desks, jobs, out).await?;
-    Ok(if filed == Outcome::Good {
-        fetched
-    } else {
-        filed
-    })
+    sync::run(store, desks, jobs, out).await
 }
 
 pub fn show(
@@ -131,8 +166,15 @@ pub fn show(
     match history.source {
         Some(SourceKind::DoltHub) => writeln!(
             out,
-            "Not compared with a second source, as there is no other open one"
+            "Not compared with a second source; a free key for Twelve Data makes that possible"
         )?,
+        Some(SourceKind::TwelveData) if history.compared_days == 0 => writeln!(
+            out,
+            "Not compared with DoltHub yet; the dashboard does that in the background"
+        )?,
+        Some(SourceKind::TwelveData) => {
+            writeln!(out, "{} compared with DoltHub", history.compared_days)?
+        }
         Some(SourceKind::UpstoxBse) => {
             writeln!(
                 out,
@@ -149,9 +191,13 @@ pub fn show(
         )?;
     }
     let bars = store.latest_prices(&company.share, days)?;
-    let has_bse = bars.iter().any(|stored| stored.other_close.is_some());
-    let bse = |text: &str| match has_bse {
-        true => format!("{text:>14}"),
+    let has_other = bars.iter().any(|stored| stored.other_close.is_some());
+    let second = match market {
+        Market::India => "BSE",
+        Market::UnitedStates => "DoltHub",
+    };
+    let other = |text: &str| match has_other {
+        true => format!("{text:>18}"),
         false => String::new(),
     };
     writeln!(
@@ -162,13 +208,13 @@ pub fn show(
         "High",
         "Low",
         "Close",
-        bse("Close on BSE"),
+        other(&format!("Close on {second}")),
         "Volume"
     )?;
     for stored in &bars {
         let bar = &stored.bar;
-        let on_bse = stored.other_close;
-        let on_bse = on_bse.map_or("-".to_owned(), |close| price(close, market));
+        let second = stored.other_close;
+        let second = second.map_or("-".to_owned(), |close| price(close, market));
         writeln!(
             out,
             "{:<12}{:>12}{:>12}{:>12}{:>12}{}{:>16}  {}, fetched {}",
@@ -177,7 +223,7 @@ pub fn show(
             price(bar.high, market),
             price(bar.low, market),
             price(bar.close, market),
-            bse(&on_bse),
+            other(&second),
             market.digits().group(bar.volume.into(), 0),
             stored.source,
             stored.fetched_at.strftime("%Y-%m-%d")
@@ -189,7 +235,7 @@ pub fn show(
     for far in &history.disputed {
         writeln!(
             out,
-            "{} far from BSE: {} here and {} there",
+            "{} far from {second}: {} here and {} there",
             far.day, far.close, far.other_close
         )?;
     }

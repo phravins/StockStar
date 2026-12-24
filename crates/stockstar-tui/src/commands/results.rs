@@ -7,15 +7,16 @@ use std::{
 };
 
 use anyhow::Result;
-use jiff::{Timestamp, ToSpan, civil::Date};
-use stockstar_core::{Basis, Listing, Market, to_india_time};
+use jiff::{SignedDuration, Timestamp, ToSpan, civil::Date};
+use stockstar_core::{Basis, Listing, Market, PeriodLength, SourceKind, to_india_time};
 use stockstar_sources::{
     ecb::Ecb,
+    fincrux::{Fincrux, FincruxError},
     sec::{Filed, Sec, SecError},
 };
 use stockstar_store::{Store, StoredFiling};
 
-use super::{rate::foreign_currency, shares::resolve};
+use super::{prices::Sources, rate::foreign_currency, shares::resolve, show::NOT_OFFICIAL};
 use crate::Outcome;
 
 /// Three years in a row are the least that is rated.
@@ -26,6 +27,239 @@ const QUARTER_DUE_DAYS: i32 = 45;
 /// From this quarter on, NSE lists results as integrated filings on a page of
 /// their own.
 const FIRST_INTEGRATED: Date = Date::constant(2025, 3, 31);
+/// The first companies publish their results so many days after a quarter.
+const FIRST_RESULTS_DAYS: i32 = 15;
+/// The data service for India takes few requests, so it is asked again after
+/// this time while new results are due, and after that one when it had none.
+const WHILE_DUE: SignedDuration = SignedDuration::from_hours(7 * 24);
+const WHEN_NONE: SignedDuration = SignedDuration::from_hours(14 * 24);
+/// The SEC has no such limit, and results can be filed on any day.
+const AT_THE_SEC: SignedDuration = SignedDuration::from_hours(20);
+
+/// Whether results of companies in India are taken from the data service. They
+/// stay off until those of five companies, as the service gives them, agree with
+/// the reports of the companies: `zz_probe india` prints them.
+pub const USES_FINCRUX: bool = false;
+
+/// Fetches the results of these companies from everywhere, and the exchange
+/// rates that go with them.
+pub async fn fetch(
+    store: &mut Store,
+    sources: &Sources,
+    shares: &[Listing],
+    now: Timestamp,
+    out: &mut impl Write,
+) -> Result<Outcome> {
+    let mut found = vec![from_sec(store, &sources.sec, shares, now, out).await?];
+    if let Some(fincrux) = &sources.fincrux {
+        found.push(from_fincrux(store, fincrux, shares, now, out).await?);
+    }
+    if need_rates(store, shares)? {
+        found.push(fetch_rates(store, &sources.ecb, out).await?);
+    }
+    let is_good = found.iter().all(|outcome| *outcome == Outcome::Good);
+    Ok(if is_good {
+        Outcome::Good
+    } else {
+        Outcome::Problems
+    })
+}
+
+/// How a company in India gets its results from the data service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FromService {
+    /// The service knows only shares on NSE.
+    NotCovered,
+    /// The files of the company are all there, and they count more.
+    NotNeeded,
+    /// It is time to ask.
+    Due,
+    /// Nothing new can be there yet.
+    UpToDate,
+    /// It had nothing about this company, and is asked again on that day.
+    HasNone(Date),
+    /// The free requests are used up until then.
+    UsedUp(Timestamp),
+}
+
+/// Whether the data service is to be asked about a company now.
+pub fn from_service(store: &Store, share: &Listing, now: Timestamp) -> Result<FromService> {
+    if share.id.market() != Market::India || !share.venue.on_nse() {
+        return Ok(FromService::NotCovered);
+    }
+    let filings = store.filings(&share.id)?;
+    if quarters(&filings, now)
+        .iter()
+        .all(|(_, stored)| stored.is_some())
+    {
+        return Ok(FromService::NotNeeded);
+    }
+    let asked_at = store.asked_at(&share.id)?;
+    let due = || -> Result<FromService> {
+        Ok(match store.paused_until(SourceKind::Fincrux, now)? {
+            Some(until) => FromService::UsedUp(until),
+            None => FromService::Due,
+        })
+    };
+    let Some(asked_at) = asked_at else {
+        return due();
+    };
+    let Some(stored) = store.collected(&share.id)? else {
+        let again = asked_at + WHEN_NONE;
+        if again > now {
+            return Ok(FromService::HasNone(to_india_time(again).date()));
+        }
+        return due();
+    };
+    // After a split the number of shares has to be counted again.
+    let history = store.price_history(&share.id)?;
+    let rescaled = history.and_then(|history| history.rescaled_on);
+    let has_new_scale = rescaled.is_some_and(|day| day > to_india_time(asked_at).date());
+    let periods = stored.figures.iter().map(|stored| stored.figure.period);
+    let latest = periods
+        .filter(|p| p.length().is_some())
+        .map(|p| p.end())
+        .max();
+    let next = latest.map(|end| end.saturating_add(1.day()).saturating_add(3.months()));
+    let is_time = next.is_none_or(|next| {
+        next.saturating_add(FIRST_RESULTS_DAYS.days()) <= to_india_time(now).date()
+    });
+    if has_new_scale || (is_time && asked_at + WHILE_DUE <= now) {
+        due()
+    } else {
+        Ok(FromService::UpToDate)
+    }
+}
+
+/// Whether the source of a company's results can have something new. The one
+/// for India needs a key of the user.
+pub fn is_due(store: &Store, share: &Listing, with_key: bool, now: Timestamp) -> Result<bool> {
+    match share.id.market() {
+        Market::India => Ok(with_key && from_service(store, share, now)? == FromService::Due),
+        Market::UnitedStates => {
+            let asked_at = store.asked_at(&share.id)?;
+            Ok(asked_at.is_none_or(|at| at + AT_THE_SEC <= now))
+        }
+    }
+}
+
+/// Asks the data service for the results of the companies in India that need
+/// them. It takes only a few requests a day, so the others are left out.
+pub async fn from_fincrux(
+    store: &mut Store,
+    fincrux: &Fincrux,
+    shares: &[Listing],
+    now: Timestamp,
+    out: &mut impl Write,
+) -> Result<Outcome> {
+    let mut outcome = Outcome::Good;
+    for share in shares {
+        match from_service(store, share, now)? {
+            FromService::Due => {}
+            FromService::UsedUp(until) => {
+                writeln!(out, "{}: {}", share.symbol, used_up(until))?;
+                break;
+            }
+            _ => continue,
+        }
+        let error = match ask(store, fincrux, share, now, out).await? {
+            Ok(()) => continue,
+            Err(error) => error,
+        };
+        writeln!(out, "{}: no results: {error}", share.symbol)?;
+        out.flush()?;
+        match error {
+            FincruxError::NoResults => {}
+            FincruxError::UsedUp { .. } => break,
+            // It would refuse the next question too.
+            FincruxError::BadKey | FincruxError::Refused(_) => return Ok(Outcome::Problems),
+            _ => outcome = Outcome::Problems,
+        }
+    }
+    Ok(outcome)
+}
+
+/// Says when the data service takes requests again.
+pub fn used_up(until: Timestamp) -> String {
+    let until = to_india_time(until).strftime("%d %b, %H:%M in India");
+    format!("the free requests of today at Fincrux are used up; it goes on after {until}")
+}
+
+/// Asks about one company, and stores the results or why there are none.
+pub async fn ask(
+    store: &mut Store,
+    fincrux: &Fincrux,
+    share: &Listing,
+    now: Timestamp,
+    out: &mut impl Write,
+) -> Result<Result<(), FincruxError>> {
+    let known = store.collected(&share.id)?.map(|stored| stored.basis);
+    let order = match known {
+        Some(Basis::Standalone) => [Basis::Standalone, Basis::Consolidated],
+        _ => [Basis::Consolidated, Basis::Standalone],
+    };
+    let mut answer = Err(FincruxError::NoResults);
+    for basis in order {
+        answer = fincrux.results(share, basis).await;
+        if !matches!(answer, Err(FincruxError::NoResults)) {
+            break;
+        }
+    }
+    let results = match answer {
+        Ok(results) => results,
+        Err(error) => {
+            match &error {
+                FincruxError::UsedUp { wait } => {
+                    let wait = SignedDuration::try_from(*wait).unwrap_or(SignedDuration::ZERO);
+                    store.pause(SourceKind::Fincrux, now + wait)?;
+                }
+                // The same question would get the same answer tomorrow.
+                FincruxError::NoResults
+                | FincruxError::OtherShare(_)
+                | FincruxError::BadResponse(_) => store.note_question(&share.id, now)?,
+                FincruxError::BadKey
+                | FincruxError::Refused(_)
+                | FincruxError::Unavailable(_)
+                | FincruxError::Network(_) => {}
+            }
+            return Ok(Err(error));
+        }
+    };
+    store.add_companies(std::slice::from_ref(share))?;
+    store.save_collected(&results)?;
+    store.note_question(&share.id, now)?;
+    let periods = results.figures.iter().map(|figure| figure.period);
+    let years = periods
+        .clone()
+        .filter(|p| p.length() == Some(PeriodLength::Year));
+    let years: std::collections::BTreeSet<Date> = years.map(|p| p.end()).collect();
+    let latest = periods
+        .filter(|p| p.length().is_some())
+        .map(|p| p.end())
+        .max();
+    let latest = latest.map_or(String::new(), |end| format!(", the latest to {end}"));
+    writeln!(
+        out,
+        "{}: {} results of {} years from Fincrux{latest}; {NOT_OFFICIAL}",
+        share.symbol,
+        results.basis,
+        years.len()
+    )?;
+    if let Some(first) = results.held.first() {
+        let count = match results.held.len() {
+            1 => "1 figure".to_owned(),
+            count => format!("{count} figures"),
+        };
+        writeln!(
+            out,
+            "  {count} held back, from {}: {}",
+            first.metric.label(),
+            first.reason
+        )?;
+    }
+    out.flush()?;
+    Ok(Ok(()))
+}
 
 /// Fetches all results that the companies of these shares filed with the SEC.
 /// Shares in India are left out. A company without any results is no problem.
@@ -33,6 +267,7 @@ pub async fn from_sec(
     store: &mut Store,
     sec: &Sec,
     shares: &[Listing],
+    now: Timestamp,
     out: &mut impl Write,
 ) -> Result<Outcome> {
     let mut outcome = Outcome::Good;
@@ -42,6 +277,7 @@ pub async fn from_sec(
         match sec.filings(share).await {
             Ok(Filed { filings, newer }) => {
                 let new = store.replace_filings(&filings, newer.as_ref())?;
+                store.note_question(&share.id, now)?;
                 let latest = filings
                     .iter()
                     .max_by_key(|f| (f.period.end(), f.filed.date));
@@ -64,7 +300,9 @@ pub async fn from_sec(
                     error,
                     SecError::UnknownCompany | SecError::OtherSymbol { .. } | SecError::NoResults
                 );
-                if !is_answer {
+                if is_answer {
+                    store.note_question(&share.id, now)?;
+                } else {
                     outcome = Outcome::Problems;
                 }
             }
@@ -136,6 +374,13 @@ pub fn needed(
             )?,
             None => writeln!(out, "  MISSING  {quarter}")?,
         }
+    }
+    if let Some(found) = store.collected(&share.id)? {
+        writeln!(
+            out,
+            "\n{} results from {} are stored; a {NOT_OFFICIAL}. The official files below count more.",
+            found.basis, found.source
+        )?;
     }
     let pages = pages(&share, &quarters);
     if pages.is_empty() {

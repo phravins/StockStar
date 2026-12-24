@@ -99,6 +99,8 @@ coded_enum! {
         UsGaap = "us_gaap", "US GAAP";
         Ifrs = "ifrs", "IFRS";
         JGaap = "j_gaap", "J-GAAP";
+        /// Data services do not say which one the results follow.
+        Unstated = "unstated", "standard not stated";
     }
 }
 
@@ -122,6 +124,9 @@ coded_enum! {
         UpstoxBse = "upstox_bse", "Upstox, BSE";
         SecEdgar = "sec_edgar", "SEC EDGAR";
         DoltHub = "dolthub", "DoltHub";
+        TwelveData = "twelvedata", "Twelve Data";
+        /// Results that a data service collected, not the filings themselves.
+        Fincrux = "fincrux", "Fincrux";
     }
 }
 
@@ -131,6 +136,8 @@ coded_enum! {
         User = "user", "entered by you";
         FileName = "file_name", "read from the file name";
         Source = "source", "stated by the source";
+        /// Data services do not say when results were filed.
+        Fetched = "fetched", "the day on which it was fetched";
     }
 }
 
@@ -145,6 +152,7 @@ coded_enum! {
         User = "user", "entered by you";
         /// In the United States a share is known by its symbol, not its ISIN.
         Registrant = "registrant", "looked up by the symbol at the SEC";
+        Service = "service", "looked up by the symbol at the data service";
     }
 }
 
@@ -260,6 +268,20 @@ pub struct FilingRecord {
     /// The name of the form, for example 10-K, if the source has one.
     pub form: Option<String>,
     pub source: SourceRecord,
+    pub figures: Vec<Figure>,
+    pub held: Vec<HeldFact>,
+}
+
+/// The results of a company as a data service has collected them. They are not
+/// the filings themselves, so they are stored apart and never mixed with them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectedResults {
+    pub share: ShareId,
+    pub entity_kind: EntityKind,
+    pub basis: Basis,
+    pub source: SourceRecord,
+    /// What all shares cost on the day on which the service was asked.
+    pub market_value: Option<Decimal>,
     pub figures: Vec<Figure>,
     pub held: Vec<HeldFact>,
 }

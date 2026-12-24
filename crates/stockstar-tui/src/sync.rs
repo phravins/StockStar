@@ -1,11 +1,14 @@
 //! Brings daily prices up to date by asking only for the days that are missing.
 //! In India every new price is checked against the trading days of the exchanges
 //! and, if the share trades on both, the price on NSE against the one on BSE.
+//! In the United States a second source is asked later, on its own.
 //!
 //! Every request for more days also covers the stored days next to them. If one
 //! of those prices has changed, the source has recalculated its history, for
 //! example after a share split, and the whole history is fetched again.
 
+mod compared;
+mod fast;
 mod united_states;
 
 use std::{
@@ -18,25 +21,28 @@ use anyhow::Result;
 use jiff::{Timestamp, ToSpan, civil::Date, tz::Offset};
 use rust_decimal::Decimal;
 use stockstar_core::{
-    DailyBar, HeldBar, Isin, Listing, Market, PriceFetch, ShareId, SourceKind, Venue,
+    DailyBar, Disputed, HeldBar, Isin, Listing, Market, PriceFetch, ShareId, SourceKind, Venue,
     before_listing, compare, last_jump, out_of_place, rating::since_last_jump, to_india_time,
 };
 use stockstar_sources::{
     dolthub::{DoltHub, DoltHubError},
+    twelvedata::{TwelveData, TwelveDataError},
     upstox::{Exchange, Upstox, UpstoxError},
 };
 use stockstar_store::{PriceHistory, PriceUpdate, Store};
 use thiserror::Error;
 use tokio::task::JoinSet;
 
+pub use compared::{compare as compare_later, is_due as is_comparison_due};
+
 use crate::Outcome;
 
-/// How far back the first fetch goes when the user does not say. Upstox gives
-/// ten years at once; the source for the United States is far slower.
-const fn default_years(market: Market) -> i32 {
-    match market {
-        Market::India => 10,
-        Market::UnitedStates => 5,
+/// How far back the first fetch goes when the user does not say. Upstox and
+/// Twelve Data give ten years at once; DoltHub is far slower.
+const fn default_years(source: SourceKind) -> i32 {
+    match source {
+        SourceKind::DoltHub => 5,
+        _ => 10,
     }
 }
 
@@ -70,12 +76,21 @@ pub fn is_stale(market: Market, history: &PriceHistory, now: Timestamp) -> bool 
     }
 }
 
-/// Where the prices of a share come from.
-fn source_of(venue: Venue) -> SourceKind {
+/// Whether there is a day that is over and was not asked for, or older prices
+/// that the source still owes.
+pub fn is_behind(market: Market, history: &PriceHistory, now: Timestamp) -> bool {
+    history.asked_to < last_complete_day(market, now) || history.wanted_from.is_some()
+}
+
+/// Where the prices of a share come from. Prices in the United States come from
+/// Twelve Data for a user `with_key`.
+fn source_of(venue: Venue, with_key: bool) -> SourceKind {
     if venue.on_nse() {
         SourceKind::UpstoxApi
     } else if venue.on_bse() {
         SourceKind::UpstoxBse
+    } else if with_key {
+        SourceKind::TwelveData
     } else {
         SourceKind::DoltHub
     }
@@ -85,6 +100,8 @@ fn source_of(venue: Venue) -> SourceKind {
 #[derive(Clone)]
 pub struct Desks {
     pub upstox: Arc<Upstox>,
+    /// Needs a key of the user.
+    pub twelvedata: Option<TwelveData>,
     pub dolthub: DoltHub,
 }
 
@@ -106,27 +123,41 @@ pub struct Job {
     stored: Vec<DailyBar>,
     /// The first day with a stored price, if there is any.
     oldest: Option<Date>,
-    /// Whether the stored prices are from another exchange, as when a share
-    /// that was only on BSE comes to NSE. They are replaced as a whole.
+    /// Whether the stored prices are from another source, as when a share that
+    /// was only on BSE comes to NSE. They are replaced as a whole.
     moved: bool,
+    /// Whether the stored prices are from Twelve Data.
+    was_fast: bool,
 }
 
 /// Works out what to ask for. Gives `None` when nothing is missing.
-pub fn plan(store: &Store, share: &Listing, from: Option<Date>, last: Date) -> Result<Option<Job>> {
+pub fn plan(
+    store: &Store,
+    share: &Listing,
+    from: Option<Date>,
+    last: Date,
+    with_key: bool,
+) -> Result<Option<Job>> {
     let history = store.price_history(&share.id)?;
     let market = share.id.market();
-    let first = match &history {
+    let source = history.as_ref().and_then(|history| history.source);
+    let source_now = source_of(share.venue, with_key);
+    let moved = source.is_some_and(|source| source != source_now);
+    let mut first = match &history {
         Some(history) => {
             let wanted = history.wanted_from.unwrap_or(history.asked_from);
             from.map_or(wanted, |from| from.min(wanted))
         }
-        None => from.unwrap_or_else(|| default_start(market, last)),
+        None => from.unwrap_or_else(|| default_start(source_now, last)),
     };
+    if moved && source_now == SourceKind::TwelveData {
+        first = first.min(default_start(source_now, last));
+    }
     let whole = (first, last);
-    let source = history.as_ref().and_then(|history| history.source);
-    let moved = source.is_some_and(|source| source != source_of(share.venue));
     let ranges = match &history {
-        Some(history) if moved && last <= history.asked_to => Vec::new(),
+        Some(history) if moved && last <= history.asked_to && history.wanted_from.is_none() => {
+            Vec::new()
+        }
         Some(_) if moved => vec![whole],
         Some(history) => missing(market, history, whole),
         None => Vec::from_iter((first <= last).then_some(whole)),
@@ -144,6 +175,7 @@ pub fn plan(store: &Store, share: &Listing, from: Option<Date>, last: Date) -> R
         stored,
         oldest: history.and_then(|h| h.first).map(|bar| bar.day),
         moved,
+        was_fast: source == Some(SourceKind::TwelveData),
     }))
 }
 
@@ -179,8 +211,8 @@ fn missing(market: Market, history: &PriceHistory, whole: Range) -> Vec<Range> {
 
 /// Whole years that end on `last`. Ten of them are exactly what one request to
 /// Upstox may cover.
-fn default_start(market: Market, last: Date) -> Date {
-    let before = last.saturating_sub(default_years(market).years());
+fn default_start(source: SourceKind, last: Date) -> Date {
+    let before = last.saturating_sub(default_years(source).years());
     before.tomorrow().unwrap_or(before)
 }
 
@@ -241,6 +273,10 @@ pub async fn run(
     if !jobs.is_empty() {
         in_india(store, desks.upstox, jobs, &mut totals, out).await?;
     }
+    let elsewhere = match &desks.twelvedata {
+        Some(twelvedata) => fast::run(store, twelvedata, elsewhere, &mut totals, out).await?,
+        None => elsewhere,
+    };
     if !elsewhere.is_empty() {
         united_states::run(store, &desks.dolthub, elsewhere, &mut totals, out).await?;
     }
@@ -437,7 +473,13 @@ pub fn write_state(store: &Store, share: &Listing, out: &mut impl Write) -> Resu
         Venue::Nse | Venue::Bse => {
             writeln!(out, ", only on {}", share.traded_on())?;
         }
-        _ => writeln!(out, ", {}", share.traded_on())?,
+        _ => {
+            write!(out, ", {}", share.traded_on())?;
+            if history.compared_days > 0 {
+                write!(out, ", {} compared with DoltHub", history.compared_days)?;
+            }
+            writeln!(out)?;
+        }
     }
     write_jump(store, &share.id, out)
 }
@@ -474,6 +516,8 @@ enum Trouble {
     Upstox(#[from] UpstoxError),
     #[error(transparent)]
     DoltHub(#[from] DoltHubError),
+    #[error(transparent)]
+    TwelveData(#[from] TwelveDataError),
     #[error("{0} has no ISIN")]
     NoIsin(ShareId),
     /// Not remembered as an answer, because the days would never be asked for

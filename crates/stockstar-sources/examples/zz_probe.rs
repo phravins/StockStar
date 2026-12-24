@@ -1,70 +1,58 @@
-//! Checks that this computer can reach Upstox and that StockStar understands
-//! its answers, by reading the list of shares and ten years of prices of
-//! five large companies. This needs no account and stores nothing.
+//! Checks that this computer can reach the sources and that StockStar
+//! understands their answers. It stores nothing.
 //!
-//! With an Analytics Token of Upstox it also asks for the results of these
-//! companies. It takes the token of the environment, the one that the dashboard
-//! saved, or asks for one, and shows none of them. It puts each answer, just as
-//! it came, into `target/upstox-answers`, to be compared with what the
-//! companies have published. That folder is not part of the repository.
+//! - `zz_probe` reads the list of shares and ten years of prices of five large
+//!   companies in India from Upstox. This needs no account.
+//! - `zz_probe us` compares a year of prices of ten companies in the United
+//!   States at Twelve Data and DoltHub. This needs the key for Twelve Data.
+//! - `zz_probe india` prints the results of the five companies in India as
+//!   Fincrux gives them, to compare them with the reports of the companies. This
+//!   needs the key for Fincrux, and all five free requests of a day. With
+//!   symbols after it, as in `india TCS`, it asks for these only.
 //!
-//! Run it with `cargo run -p stockstar-sources --example zz_probe`.
+//! The keys are those that were saved in the dashboard. Run it with
+//! `cargo run -p stockstar-sources --example zz_probe`.
 
-use std::{
-    error::Error,
-    fs,
-    io::{self, IsTerminal, Write},
-    path::Path,
-};
+use std::{collections::BTreeMap, error::Error};
 
 use jiff::{Timestamp, ToSpan};
-use stockstar_core::to_india_time;
-use stockstar_sources::upstox::{Exchange, Token, Upstox, UpstoxError};
+use rust_decimal::Decimal;
+use stockstar_core::{Basis, Listing, Metric, PeriodLength, Venue, to_india_time};
+use stockstar_sources::{
+    dolthub::DoltHub,
+    fincrux::Fincrux,
+    key::{Key, Service},
+    twelvedata::TwelveData,
+    upstox::{Exchange, Upstox},
+};
 
-/// Two ordinary companies, one with minority owners, a bank and a lender.
+/// A bank, a lender, one with minority owners and two ordinary companies.
 const COMPANIES: [(&str, &str); 5] = [
+    ("HDFCBANK", "INE040A01034"),
+    ("BAJFINANCE", "INE296A01032"),
+    ("RELIANCE", "INE002A01018"),
+    ("TATASTEEL", "INE081A01020"),
     ("TCS", "INE467B01029"),
-    ("Reliance Industries", "INE002A01018"),
-    ("Tata Steel", "INE081A01020"),
-    ("HDFC Bank", "INE040A01034"),
-    ("Bajaj Finance", "INE296A01032"),
 ];
 
-/// The name of the file and the address of each kind of answer.
-const ANSWERS: [(&str, &str); 9] = [
-    (
-        "income-group-years",
-        "income-statement?type=consolidated&time_period=yearly&fs=true",
-    ),
-    (
-        "income-group-quarters",
-        "income-statement?type=consolidated&time_period=quarterly&fs=true",
-    ),
-    (
-        "income-alone-years",
-        "income-statement?type=standalone&time_period=yearly&fs=true",
-    ),
-    (
-        "balance-group",
-        "balance-sheet?type=consolidated&time_period=yearly&fs=true",
-    ),
-    (
-        "balance-alone",
-        "balance-sheet?type=standalone&time_period=yearly&fs=true",
-    ),
-    ("cash-group", "cash-flow?type=consolidated&fs=true"),
-    ("profile", "profile"),
-    ("ratios", "key-ratios"),
-    ("actions", "corporate-actions"),
+const THERE: [&str; 10] = [
+    "AAPL", "MSFT", "NVDA", "GOOGL", "WMT", "JPM", "KO", "XOM", "NFLX", "F",
 ];
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let upstox = Upstox::new()?.with_token(token()?);
-    // The results come first, so that a wrong token shows at once.
-    if upstox.has_token() {
-        save_results(&upstox).await?;
+async fn main() -> Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        None => prices_in_india().await,
+        Some("us") => prices_in_the_us().await,
+        Some("india") => results_in_india().await,
+        Some(_) => Err("use `us`, `india` or nothing".into()),
     }
+}
+
+async fn prices_in_india() -> Result<()> {
+    let upstox = Upstox::new()?;
     let last = to_india_time(Timestamp::now()).date().yesterday()?;
     let first = last.checked_sub(10.years())?;
     println!("{} shares on NSE", upstox.shares().await?.len());
@@ -77,43 +65,94 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let held: usize = fetches.iter().map(|fetch| fetch.held.len()).sum();
         println!("{name}: {days} days, {held} held back");
     }
-    if !upstox.has_token() {
-        println!("\nONLY PRICES were checked. There was no token, so NO RESULTS were saved.");
-    } else {
-        println!("\nThe prices were checked and the results are saved.");
+    Ok(())
+}
+
+async fn prices_in_the_us() -> Result<()> {
+    let key = Key::of_user(Service::TwelveData).ok_or("there is no key for Twelve Data")?;
+    let shares = Upstox::new()?.us_shares().await?;
+    let wanted = |share: &&Listing| THERE.contains(&share.symbol.as_str());
+    let shares: Vec<&Listing> = shares.iter().filter(wanted).collect();
+    let ids: Vec<_> = shares.iter().map(|share| share.id.clone()).collect();
+    // The open source is a day or two late.
+    let last = to_india_time(Timestamp::now())
+        .date()
+        .checked_sub(4.days())?;
+    let first = last.checked_sub(1.year())?;
+    let dolthub = DoltHub::new()?;
+    let mut there = dolthub
+        .daily_prices(&ids, first, last, &BTreeMap::new())
+        .await?;
+    let twelvedata = TwelveData::new(key)?;
+    for share in shares {
+        let here = twelvedata.daily_prices(share, first, last).await?;
+        let here = here.into_iter().flat_map(|fetch| fetch.bars);
+        let other = there.pages.remove(&share.id).unwrap_or_default();
+        let other = other.into_iter().flat_map(|fetch| fetch.bars);
+        let other: BTreeMap<_, _> = other.map(|bar| (bar.day, bar.close)).collect();
+        let (mut both, mut far, mut largest) = (0, 0, Decimal::ZERO);
+        for bar in here {
+            if let Some(close) = other.get(&bar.day) {
+                let gap = (bar.close - close).abs() / close * Decimal::ONE_HUNDRED;
+                both += 1;
+                far += u32::from(gap > Decimal::ONE);
+                largest = largest.max(gap);
+            }
+        }
+        println!(
+            "{}: {both} days in both of {}, {far} differ by more than 1%, the largest gap is {}%",
+            share.symbol,
+            other.len(),
+            largest.round_dp(3)
+        );
     }
     Ok(())
 }
 
-/// The token of the user, or the one that is typed now.
-fn token() -> io::Result<Option<Token>> {
-    let token = Token::of_user();
-    if token.is_some() || !io::stdin().is_terminal() {
-        return Ok(token);
-    }
-    print!("Paste the Analytics Token of Upstox and press Enter: ");
-    io::stdout().flush()?;
-    let mut typed = String::new();
-    io::stdin().read_line(&mut typed)?;
-    Ok(Token::new(&typed))
-}
-
-async fn save_results(upstox: &Upstox) -> Result<(), Box<dyn Error>> {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/upstox-answers");
-    upstox.try_token().await?;
-    fs::create_dir_all(&folder)?;
-    for (name, isin) in COMPANIES {
-        for (kind, address) in ANSWERS {
-            match upstox.about(isin, address).await {
-                Ok(body) => {
-                    fs::write(folder.join(format!("{name} {kind}.json")), &body)?;
-                    println!("{name} {kind}: {} bytes", body.len());
-                }
-                Err(error @ UpstoxError::Refused { .. }) => println!("{name} {kind}: {error}"),
-                Err(error) => return Err(error.into()),
+async fn results_in_india() -> Result<()> {
+    let key = Key::of_user(Service::Fincrux).ok_or("there is no key for Fincrux")?;
+    let fincrux = Fincrux::new(key)?;
+    let wanted: Vec<String> = std::env::args().skip(2).collect();
+    for (symbol, isin) in COMPANIES {
+        if !wanted.is_empty() && !wanted.iter().any(|name| name == symbol) {
+            continue;
+        }
+        let share = Listing {
+            id: isin.parse()?,
+            symbol: symbol.to_owned(),
+            name: symbol.to_owned(),
+            venue: Venue::NseAndBse,
+            small: false,
+            bse_code: None,
+            cik: None,
+        };
+        let found = match fincrux.results(&share, Basis::Consolidated).await {
+            Ok(found) => found,
+            Err(error) => {
+                println!("{symbol}: {error}");
+                continue;
             }
+        };
+        let years = found.figures.iter().filter(|figure| {
+            figure
+                .period
+                .length()
+                .is_none_or(|l| l == PeriodLength::Year)
+                && figure.metric != Metric::FaceValue
+        });
+        for figure in years {
+            println!(
+                "{symbol},{},{},{}",
+                figure.period, figure.metric, figure.value
+            );
+        }
+        for held in &found.held {
+            println!(
+                "{symbol} held back: {}: {}",
+                held.metric.label(),
+                held.reason
+            );
         }
     }
-    println!("The answers are in {}", folder.display());
     Ok(())
 }

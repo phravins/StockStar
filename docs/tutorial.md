@@ -224,8 +224,12 @@ $ stockstar rate US:AAPL
 $ stockstar export US:AAPL
 ```
 
-The open source for these prices is slow. The first time takes about five minutes, for one
+The open source for these prices is slow. In the dashboard the stars come after about a minute, and
+the older years follow in the background. A command waits a few minutes for everything, for one
 share or for ten, so name several at once: `stockstar fetch US:AAPL US:MSFT US:NVDA`.
+
+With a free key of Twelve Data the prices come within seconds: press **k** in the dashboard and
+follow the [three steps](dashboard.md#keys).
 
 About half of the companies there have [no stars](analysis.md#companies-in-the-united-states),
 and StockStar says why. Common reasons are fewer than three years of results, no revenue, and

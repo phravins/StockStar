@@ -60,6 +60,9 @@ stockstar dashboard --offline
 
 Where there is no terminal, as in a script, `stockstar` alone prints the help.
 
+The keys of data services are entered in the dashboard. Scripts can set them with the environment
+variables `STOCKSTAR_TWELVEDATA_KEY` and `STOCKSTAR_FINCRUX_KEY`.
+
 ## search
 
 Finds shares in India and the United States by symbol, name, ISIN or BSE number.
@@ -79,7 +82,8 @@ SAFFRONTEX    INE034W01015  NSE and BSE     SAFFRON TEXTILES LIMITED
 ## fetch
 
 Gets the daily prices that are missing and, for companies in the United States, their results and
-the exchange rates that some of them need.
+the exchange rates that some of them need. With a [key](dashboard.md#keys) prices in the United
+States come within seconds.
 
 ```sh
 stockstar fetch TCS INFY                # these companies
@@ -91,7 +95,7 @@ stockstar fetch --all                   # every share on NSE and BSE
 
 | Option | What it does |
 | --- | --- |
-| `--from DATE` | Goes back to this date, in India at most to January 2000. Without it the first fetch gets 10 years, and 5 in the United States |
+| `--from DATE` | Goes back to this date, in India at most to January 2000. Without it the first fetch gets 10 years, and 5 in the United States without a key |
 | `--all` | Fetches every share on NSE and BSE. This takes over two hours the first time |
 
 A later fetch asks only for new days. After a split or bonus it gets the whole history again.

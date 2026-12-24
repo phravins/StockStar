@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use jiff::civil::Date;
+use jiff::{Timestamp, civil::Date};
 use stockstar_core::{
-    AccountingStandard, Basis, Currency, DailyBar, DateOrigin, EntityKind, EuroRate, Figure,
-    FilingDate, FilingRecord, HeldBar, HeldFact, IsinOrigin, Listing, Market, Metric, PriceFetch,
-    RateFetch, ShareId, SourceKind, SourceRecord, Venue,
+    AccountingStandard, Basis, CollectedResults, Currency, DailyBar, DateOrigin, Disputed,
+    EntityKind, EuroRate, Figure, FilingDate, FilingRecord, HeldBar, HeldFact, IsinOrigin, Listing,
+    Market, Metric, PriceFetch, RateFetch, ShareId, SourceKind, SourceRecord, Venue,
 };
 use stockstar_store::{PriceUpdate, Saved, Store, StoreError};
 
@@ -909,4 +909,130 @@ fn the_watchlist_follows_a_share_to_its_new_isin() {
         .save_listings(Market::India, &[after], LISTED.parse().unwrap())
         .unwrap();
     assert_eq!(watched(&store), [new]);
+}
+
+fn collected(profit: &str, at: &str) -> CollectedResults {
+    let year = "2025-04-01..2026-03-31".parse().unwrap();
+    CollectedResults {
+        share: share(COMPANY),
+        entity_kind: EntityKind::General,
+        basis: Basis::Standalone,
+        source: SourceRecord {
+            kind: SourceKind::Fincrux,
+            file_name: "ONE standalone".into(),
+            sha256: "ab".repeat(32),
+            byte_len: 10,
+            fetched_at: at.parse().unwrap(),
+        },
+        market_value: Some("250000000000".parse().unwrap()),
+        figures: vec![Figure {
+            metric: Metric::NetProfit,
+            period: year,
+            value: profit.parse().unwrap(),
+            currency: Currency::INR,
+            tag: "Net Profit".into(),
+        }],
+        held: vec![HeldFact {
+            metric: Metric::BasicEps,
+            tag: "EPS in Rs".into(),
+            reason: "it does not fit".into(),
+        }],
+    }
+}
+
+#[test]
+fn collected_results_stay_apart_from_filings() {
+    let mut store = store_with_company();
+    let company = share(COMPANY);
+    let filings = store.filings(&company).unwrap().len();
+    let figures = store.figures(&company, Basis::Standalone, None).unwrap();
+    assert_eq!(store.collected(&company).unwrap(), None);
+    let first = collected("2200000000", "2026-12-23T10:00:00Z");
+    store.save_collected(&first).unwrap();
+    let second = collected("2300000000", "2026-12-24T22:00:00Z");
+    store.save_collected(&second).unwrap();
+
+    // The later answer is there, and nothing of the one before.
+    let found = store.collected(&company).unwrap().unwrap();
+    assert_eq!(found.basis, Basis::Standalone);
+    assert_eq!(found.market_value, second.market_value);
+    assert_eq!(found.held, second.held);
+    assert_eq!(found.figures.len(), 1);
+    let stored = &found.figures[0];
+    assert_eq!(stored.figure, second.figures[0]);
+    assert_eq!(stored.isin_origin, IsinOrigin::Service);
+    assert_eq!(stored.filed.origin, DateOrigin::Fetched);
+    // In India it was the next day already.
+    assert_eq!(stored.filed.date, date("2026-12-25"));
+    assert_eq!(stored.file_name, "Fincrux ONE standalone");
+    // The filings know nothing of it.
+    assert_eq!(store.filings(&company).unwrap().len(), filings);
+    let after = store.figures(&company, Basis::Standalone, None).unwrap();
+    assert_eq!(after, figures);
+}
+
+#[test]
+fn questions_and_pauses_of_a_service_are_remembered() {
+    let mut store = store_with_company();
+    let company = share(COMPANY);
+    let [now, later]: [Timestamp; 2] =
+        ["2026-12-24T10:00:00Z", "2026-12-25T10:00:00Z"].map(|raw| raw.parse().unwrap());
+    assert_eq!(store.asked_at(&company).unwrap(), None);
+    store.note_question(&company, now).unwrap();
+    store.note_question(&company, later).unwrap();
+    assert_eq!(store.asked_at(&company).unwrap(), Some(later));
+
+    let until = |store: &Store, at| store.paused_until(SourceKind::Fincrux, at).unwrap();
+    assert_eq!(until(&store, now), None);
+    store.pause(SourceKind::Fincrux, later).unwrap();
+    assert_eq!(until(&store, now), Some(later));
+    assert_eq!(until(&store, later), None);
+    store.end_pause(SourceKind::Fincrux).unwrap();
+    assert_eq!(until(&store, now), None);
+}
+
+#[test]
+fn a_second_source_is_compared_later() {
+    let mut store = Store::open_in_memory().unwrap();
+    let company = share("US:EXMP");
+    store
+        .add_companies(&[listing("US:EXMP", "EXMP", "EXAMPLE CORP")])
+        .unwrap();
+    let days = [
+        ("2026-12-21", "10"),
+        ("2026-12-22", "11"),
+        ("2026-12-23", "12"),
+    ];
+    store
+        .save_prices(&company, &prices("2026-12-21", "2026-12-23", &days))
+        .unwrap();
+    assert_eq!(store.compared_to(&company).unwrap(), None);
+    let far = Disputed {
+        day: date("2026-12-22"),
+        close: "11".parse().unwrap(),
+        other_close: "22".parse().unwrap(),
+    };
+    let closes = [("2026-12-21", "10"), ("2026-12-22", "22")];
+    let closes = closes.map(|(day, close)| (date(day), close.parse().unwrap()));
+    let closes = BTreeMap::from(closes);
+    let range = (date("2026-12-21"), date("2026-12-22"));
+    store
+        .save_comparison(&company, range, &closes, std::slice::from_ref(&far))
+        .unwrap();
+    assert_eq!(
+        store.compared_to(&company).unwrap(),
+        Some(date("2026-12-22"))
+    );
+    // New prices for the same days leave it as it is.
+    store
+        .save_prices(&company, &prices("2026-12-21", "2026-12-23", &days))
+        .unwrap();
+    let history = store.price_history(&company).unwrap().unwrap();
+    assert_eq!((history.compared_days, history.disputed), (2, vec![far]));
+    // The next comparison finds that the day is right after all.
+    store
+        .save_comparison(&company, range, &closes, &[])
+        .unwrap();
+    let history = store.price_history(&company).unwrap().unwrap();
+    assert!(history.disputed.is_empty());
 }
