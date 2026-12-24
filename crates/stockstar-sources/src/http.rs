@@ -5,11 +5,14 @@
 use std::{num::NonZeroU32, time::Duration};
 
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
-use reqwest::{Client, Response, StatusCode, Url, header::ACCEPT, redirect::Policy};
+use reqwest::{
+    Client, Response, StatusCode, Url,
+    header::{ACCEPT, AUTHORIZATION, HeaderValue},
+    redirect::Policy,
+};
 
-use crate::upstox::Token;
-
-const ATTEMPTS: u32 = 4;
+/// How often to ask when a source is busy or out of reach.
+pub(crate) const USUAL_TRIES: u32 = 4;
 
 /// Names the program and nothing about its user.
 const USER_AGENT: &str = concat!("stock-research-tool/", env!("CARGO_PKG_VERSION"));
@@ -18,6 +21,8 @@ pub(crate) struct Http {
     client: Client,
     limit: DefaultDirectRateLimiter,
     first_wait: Duration,
+    tries: u32,
+    limit_is_an_answer: bool,
 }
 
 /// How fast and how patiently to ask.
@@ -30,6 +35,11 @@ pub(crate) struct Pace {
     pub timeout: Duration,
     /// The wait before the second try, which then doubles.
     pub first_wait: Duration,
+    /// How often to ask, at least once. Every one may count for a daily limit.
+    pub tries: u32,
+    /// Whether "too many requests" is given back like any other answer. Services
+    /// with a limit for each day use up more of it when they are asked again.
+    pub limit_is_an_answer: bool,
 }
 
 impl Pace {
@@ -40,6 +50,8 @@ impl Pace {
             at_once: NonZeroU32::MIN,
             timeout: Duration::from_secs(10),
             first_wait: Duration::from_millis(1),
+            tries: USUAL_TRIES,
+            limit_is_an_answer: false,
         }
     }
 }
@@ -69,6 +81,8 @@ impl Http {
             client,
             limit: RateLimiter::direct(quota.allow_burst(pace.at_once)),
             first_wait: pace.first_wait,
+            tries: pace.tries,
+            limit_is_an_answer: pace.limit_is_an_answer,
         })
     }
 
@@ -78,17 +92,17 @@ impl Http {
         self.get_as(None, url, largest).await
     }
 
-    /// The same with the token of a user. It goes into a header that is marked
-    /// as secret, and no error holds it.
+    /// The same with the key of a user in a header, which is marked as secret. No
+    /// error holds it, and none holds the address either.
     pub async fn get_as(
         &self,
-        token: Option<&Token>,
+        key: Option<&HeaderValue>,
         url: Url,
         largest: usize,
     ) -> Result<(StatusCode, Vec<u8>), HttpError> {
         let mut wait = self.first_wait;
-        for _ in 1..ATTEMPTS {
-            match self.get_once(token, url.clone(), largest).await {
+        for _ in 1..self.tries {
+            match self.get_once(key, url.clone(), largest).await {
                 Err(HttpError::Unavailable(_) | HttpError::Network(_)) => {
                     tokio::time::sleep(wait).await;
                 }
@@ -96,24 +110,25 @@ impl Http {
             }
             wait *= 2;
         }
-        self.get_once(token, url, largest).await
+        self.get_once(key, url, largest).await
     }
 
     async fn get_once(
         &self,
-        token: Option<&Token>,
+        key: Option<&HeaderValue>,
         url: Url,
         largest: usize,
     ) -> Result<(StatusCode, Vec<u8>), HttpError> {
         self.limit.until_ready().await;
         let mut request = self.client.get(url).header(ACCEPT, "application/json");
-        if let Some(token) = token {
-            request = request.bearer_auth(token.text());
+        if let Some(key) = key {
+            request = request.header(AUTHORIZATION, key.clone());
         }
         let response = request.send().await.map_err(network)?;
         let status = response.status();
         let body = read_body(response, largest).await?;
-        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        let is_busy = status == StatusCode::TOO_MANY_REQUESTS && !self.limit_is_an_answer;
+        if is_busy || status.is_server_error() {
             return Err(HttpError::Unavailable(status.as_u16()));
         }
         Ok((status, body))
@@ -142,6 +157,13 @@ fn network(error: reqwest::Error) -> HttpError {
         cause = inner.source();
     }
     HttpError::Network(text)
+}
+
+/// A header with a secret in it, which no message shows.
+pub(crate) fn secret(text: &str) -> Option<HeaderValue> {
+    let mut header = HeaderValue::from_str(text).ok()?;
+    header.set_sensitive(true);
+    Some(header)
 }
 
 /// Says where JSON could not be read, but not what stands there.

@@ -3,10 +3,13 @@
 
 pub mod dolthub;
 pub mod ecb;
+pub mod fincrux;
 mod http;
 pub mod india;
+pub mod key;
 mod local_file;
 pub mod sec;
+pub mod twelvedata;
 pub mod upstox;
 pub mod xbrl;
 

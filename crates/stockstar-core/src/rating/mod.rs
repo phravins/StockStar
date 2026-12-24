@@ -18,7 +18,7 @@ mod tests;
 
 pub use checks::{Check, CheckKind, CheckState};
 use facts::Facts;
-pub use facts::{Evidence, UsShare, YEARS, since_last_jump};
+pub use facts::{Evidence, NO_PRICES, Service, UsShare, YEARS, since_last_jump};
 use jiff::civil::Date;
 pub use measure::{Measure, Reading, Unit};
 pub use rules::Factor;
@@ -114,7 +114,7 @@ pub fn assess(evidence: &Evidence) -> Assessment {
         for (measure, steps) in *rules {
             match facts.score(*measure, *steps) {
                 Ok(score) => scores.push(score),
-                Err(because) if measure.may_be_missing() => left_out.push(LeftOut {
+                Err(because) if facts.may_lack(*measure) => left_out.push(LeftOut {
                     factor: *factor,
                     measure: *measure,
                     because,
@@ -170,6 +170,13 @@ pub fn assess(evidence: &Evidence) -> Assessment {
         checks,
         market_value: market_value.map(|amount| amount.value),
     }
+}
+
+/// The end of the latest year, if results of enough years in a row are there for
+/// a rating.
+pub fn latest_year(evidence: &Evidence) -> Option<Date> {
+    let year = Facts::gather(evidence).latest_year().ok()?;
+    Some(year.end())
 }
 
 fn average(scores: &[Score]) -> Decimal {

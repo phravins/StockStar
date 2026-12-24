@@ -2,8 +2,12 @@ use std::io::Write;
 
 use anyhow::{Result, bail};
 use jiff::civil::Date;
-use stockstar_core::{Basis, EntityKind, Market, StoredFigure};
-use stockstar_store::{CompanySummary, Store};
+use stockstar_core::{
+    Basis, DateOrigin, EntityKind, HeldFact, Market, StoredFigure,
+    rating::{self, Evidence, Service},
+    to_india_time,
+};
+use stockstar_store::{CompanySummary, Store, StoredResults};
 
 use crate::{Outcome, format::amount};
 
@@ -76,25 +80,91 @@ pub(super) fn write_heading(company: &CompanySummary, out: &mut impl Write) -> R
     Ok(())
 }
 
+/// What stands next to every result of a data service.
+pub const NOT_OFFICIAL: &str = "data service, not the official filing";
+
+/// The results that count for a company.
+pub struct InForce {
+    pub basis: Basis,
+    pub kind: Option<EntityKind>,
+    pub figures: Vec<StoredFigure>,
+    /// The data service that the figures are from, if they are not from
+    /// filings. Its own list of figures is empty here.
+    pub service: Option<StoredResults>,
+}
+
+impl InForce {
+    /// What the rating has to know about the data service.
+    pub fn asked(&self) -> Option<Service> {
+        self.service.as_ref().map(|service| Service {
+            name: service.source.label(),
+            market_value: service.market_value,
+            asked_on: to_india_time(service.fetched_at).date(),
+        })
+    }
+
+    /// The end of the latest year, if there are enough years for a rating.
+    fn latest_year(&self) -> Option<Date> {
+        rating::latest_year(&Evidence {
+            kind: self.kind?,
+            basis: self.basis,
+            figures: &self.figures,
+            prices: &[],
+            prices_to: None,
+            rescaled_on: None,
+            today: Date::MAX,
+            us: None,
+            service: self.asked(),
+        })
+    }
+}
+
 /// The figures on the given basis, or else on the first basis that has any.
 /// Consolidated comes first, because the shares are a part of the whole group.
+///
+/// The figures of a data service count only while the filings do not hold the
+/// years of a rating, or end earlier. The two are never mixed.
 pub fn figures_in_force(
     store: &Store,
     company: &CompanySummary,
     basis: Option<Basis>,
     as_of: Option<Date>,
-) -> Result<Option<(Basis, Vec<StoredFigure>)>> {
+) -> Result<Option<InForce>> {
     let choices = match &basis {
         Some(basis) => std::slice::from_ref(basis),
         None => &[Basis::Consolidated, Basis::Standalone][..],
     };
+    let mut official = None;
     for &basis in choices {
         let figures = store.figures(&company.share, basis, as_of)?;
         if !figures.is_empty() {
-            return Ok(Some((basis, figures)));
+            official = Some(InForce {
+                basis,
+                kind: company.entity_kind,
+                figures,
+                service: None,
+            });
+            break;
         }
     }
-    Ok(None)
+    // What a service says today was not known on an earlier day.
+    let collected = match as_of {
+        None => store.collected(&company.share)?,
+        Some(_) => None,
+    };
+    let fits = |found: &StoredResults| choices.contains(&found.basis) && !found.figures.is_empty();
+    let Some(mut service) = collected.filter(fits) else {
+        return Ok(official);
+    };
+    let collected = InForce {
+        basis: service.basis,
+        kind: Some(service.entity_kind),
+        figures: std::mem::take(&mut service.figures),
+        service: Some(service),
+    };
+    let of_service = collected.latest_year();
+    let official = official.filter(|official| official.latest_year() >= of_service);
+    Ok(Some(official.unwrap_or(collected)))
 }
 
 pub fn figures(
@@ -105,7 +175,7 @@ pub fn figures(
     out: &mut impl Write,
 ) -> Result<Outcome> {
     let company = find(store, company)?;
-    let Some((basis, figures)) = figures_in_force(store, &company, basis, as_of)? else {
+    let Some(found) = figures_in_force(store, &company, basis, as_of)? else {
         bail!(
             "no figures are stored for {} with these options",
             company.name
@@ -113,7 +183,10 @@ pub fn figures(
     };
 
     write_heading(&company, out)?;
-    write!(out, "{basis} figures")?;
+    write!(out, "{} figures", found.basis)?;
+    if let Some(service) = &found.service {
+        write!(out, " from {}, a {NOT_OFFICIAL}", service.source)?;
+    }
     match as_of {
         Some(date) => writeln!(out, " as known on {date}")?,
         None => writeln!(out)?,
@@ -122,7 +195,7 @@ pub fn figures(
         writeln!(out, "Note: {newer}")?;
     }
     let mut period = None;
-    for stored in &figures {
+    for stored in &found.figures {
         let figure = &stored.figure;
         if period != Some(figure.period) {
             period = Some(figure.period);
@@ -130,21 +203,43 @@ pub fn figures(
         }
         writeln!(
             out,
-            "  {:<36} {:>22}  {:<11} filed {} v{}  {}",
+            "  {:<36} {:>22}  {:<11} {}  {}",
             figure.metric.label(),
             amount(figure),
             stored.standard,
-            stored.filed.date,
-            stored.version,
+            known_since(stored),
             stored.file_name
         )?;
     }
     Ok(Outcome::Good)
 }
 
+/// When the figure was filed, or fetched from a data service.
+pub fn known_since(stored: &StoredFigure) -> String {
+    match stored.filed.origin {
+        DateOrigin::Fetched => format!("fetched {}", stored.filed.date),
+        _ => format!("filed {} v{}", stored.filed.date, stored.version),
+    }
+}
+
 pub fn filings(store: &Store, company: &str, out: &mut impl Write) -> Result<Outcome> {
     let company = find(store, company)?;
     write_heading(&company, out)?;
+    if let Some(found) = store.collected(&company.share)? {
+        writeln!(
+            out,
+            "\n{} results from {}, a {NOT_OFFICIAL}",
+            found.basis, found.source
+        )?;
+        writeln!(
+            out,
+            "  {} figures, fetched {}\n  SHA-256 {}",
+            found.figures.len(),
+            found.fetched_at.strftime("%Y-%m-%d %H:%M UTC"),
+            found.sha256
+        )?;
+        write_held(&found.held, out)?;
+    }
     for f in store.filings(&company.share)? {
         let audited = match f.audited {
             Some(true) => "audited",
@@ -181,15 +276,20 @@ pub fn filings(store: &Store, company: &str, out: &mut impl Write) -> Result<Out
             f.sha256,
             f.fetched_at.strftime("%Y-%m-%d %H:%M UTC")
         )?;
-        for held in &f.held {
-            writeln!(
-                out,
-                "  held back: {} ({}): {}",
-                held.metric.label(),
-                held.tag,
-                held.reason
-            )?;
-        }
+        write_held(&f.held, out)?;
     }
     Ok(Outcome::Good)
+}
+
+fn write_held(held: &[HeldFact], out: &mut impl Write) -> Result<()> {
+    for held in held {
+        writeln!(
+            out,
+            "  held back: {} ({}): {}",
+            held.metric.label(),
+            held.tag,
+            held.reason
+        )?;
+    }
+    Ok(())
 }

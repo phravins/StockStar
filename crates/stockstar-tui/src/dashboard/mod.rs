@@ -15,11 +15,13 @@ mod sources;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod today;
 mod watchlist;
 mod words;
 mod worker;
 
 use std::{
+    collections::HashSet,
     path::Path,
     time::{Duration, Instant},
 };
@@ -27,9 +29,9 @@ use std::{
 use anyhow::{Context, Result};
 use charts::Charts;
 use company::Company;
-use connect::{Connect, Known, Wish};
+use connect::{Connect, Known, KnownKeys, Wish};
 use imports::Imports;
-use jiff::Timestamp;
+use jiff::{Timestamp, civil::Date};
 use mouse::{Capture, Clicks, Spot, Spots};
 use ratatui::{
     DefaultTerminal, Frame,
@@ -42,14 +44,19 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Clear, Paragraph, TableState, Wrap},
 };
-use stockstar_core::{Basis, Listing, Market, ShareId};
-use stockstar_sources::upstox::{Token, TokenFile};
+use stockstar_core::{Basis, DailyBar, Listing, Market, ShareId, to_india_time};
+use stockstar_sources::key::{KeyFile, Service};
 use stockstar_store::{CompanySummary, Store};
 use theme::{Tone, columns, keys};
-use watchlist::{Picked, Watchlist};
+use today::Today;
+use watchlist::{Behind, Picked, Watchlist};
 use worker::{News, Task, Worker};
 
-use crate::Outcome;
+use crate::{
+    Outcome,
+    commands::{results, shares::listing_of},
+    sync,
+};
 
 /// How long to wait for a key before looking for news from the worker.
 const TICK: Duration = Duration::from_millis(100);
@@ -57,6 +64,13 @@ const TICK: Duration = Duration::from_millis(100);
 const REFRESH: Duration = Duration::from_secs(1);
 /// How long a message hides what is being done.
 const MESSAGE_STAYS: Duration = Duration::from_secs(5);
+/// How long the red notice stays in front of a company with stars.
+const NOTICE_STAYS: Duration = Duration::from_secs(10);
+/// How often to look for days and results that are new.
+const LOOK_AGAIN: Duration = Duration::from_secs(60 * 60);
+/// How long a company is open before today's price is asked for, so that
+/// walking through the list asks for nothing.
+const SETTLED: Duration = Duration::from_millis(400);
 /// The smallest window that has room for every screen.
 const SMALLEST: (u16, u16) = (64, 18);
 /// How many lines of the messages are kept.
@@ -65,6 +79,9 @@ const MESSAGES: usize = 500;
 const WHEEL_LINES: usize = 3;
 
 const NOT_ADVICE: &str = "Stars come from fixed rules and are not investment advice.";
+const DOUBLE_CHECK: &str = "Double-check before you invest.";
+const WHY_CHECK: &str = "Stars come from fixed rules and can be wrong. Compare the figures with \
+                         the company's report.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -101,11 +118,8 @@ impl Screen {
 pub fn run(database: &Path, offline: bool) -> Result<()> {
     let store = Store::open(database)?;
     let mut app = App::new(store, Worker::start(database)?, Timestamp::now, offline)?;
-    app.known = match (Token::of_environment(), Token::of_user()) {
-        (Some(_), _) => Known::Set,
-        (None, Some(_)) => Known::Saved,
-        (None, None) => Known::None,
-    };
+    app.known = KnownKeys::of_user();
+    app.on_hold = !results::USES_FINCRUX;
     if !offline {
         app.ask(Task::Lists)?;
     }
@@ -115,6 +129,14 @@ pub fn run(database: &Path, offline: bool) -> Result<()> {
     drop(capture);
     ratatui::restore();
     result
+}
+
+/// Something that is fetched without being asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Want {
+    Prices,
+    Results,
+    Comparison,
 }
 
 struct App {
@@ -130,16 +152,32 @@ struct App {
     filings: TableState,
     sources: TableState,
     imports: Imports,
-    /// The field for a token of Upstox, if it is open.
+    /// The fields for the keys to services, if they are open.
     connect: Option<Connect>,
-    /// The token that is there already.
-    known: Known,
+    /// The keys that are there already.
+    known: KnownKeys,
+    /// Whether results from Fincrux are not used yet, with or without a key.
+    on_hold: bool,
+    /// The price of today so far of the company that is open.
+    today: Option<Today>,
+    /// For which share it was asked last, and when.
+    today_asked: Option<(ShareId, Instant)>,
+    /// Since when the company is open.
+    opened_at: Instant,
+    /// Since when the red notice stands in front of it.
+    notice: Option<Instant>,
+    notice_stays: Duration,
     /// The last thing to know, in the bottom line, and since when.
     message: Option<(Tone, String, Instant)>,
     /// What the worker was asked and has not finished.
     asked: Vec<Task>,
     /// What it is doing now.
     doing: Vec<Task>,
+    /// What was fetched without being asked for, and for which day, so that
+    /// every hour asks for new days only.
+    tried: HashSet<(Want, ShareId, Date)>,
+    /// When to look for new days and results again.
+    look_at: Instant,
     /// How far it is.
     progress: Option<String>,
     log: Vec<String>,
@@ -150,8 +188,6 @@ struct App {
     /// What the mouse can click on the screen as it was drawn last.
     spots: Spots,
     clicks: Clicks,
-    /// The chart that the pointer is being dragged along.
-    dragged: Option<Rect>,
     /// Fetch only what the user asks for.
     offline: bool,
     changed: bool,
@@ -174,17 +210,24 @@ impl App {
             sources: TableState::default(),
             imports: Imports::default(),
             connect: None,
-            known: Known::None,
+            known: KnownKeys::default(),
+            on_hold: false,
+            today: None,
+            today_asked: None,
+            opened_at: Instant::now(),
+            notice: None,
+            notice_stays: NOTICE_STAYS,
             message: None,
             asked: Vec::new(),
             doing: Vec::new(),
+            tried: HashSet::new(),
+            look_at: Instant::now() + LOOK_AGAIN,
             progress: None,
             log: Vec::new(),
             log_open: None,
             refresh_at: None,
             spots: Spots::default(),
             clicks: Clicks::default(),
-            dragged: None,
             offline,
             changed: true,
             quit: false,
@@ -201,15 +244,124 @@ impl App {
         self.worker.give(task)
     }
 
+    /// Fetches the prices and the results of these shares, side by side.
     fn fetch(&mut self, shares: &[ShareId]) -> Result<()> {
-        for market in [Market::India, Market::UnitedStates] {
-            let shares = shares.iter().filter(|share| share.market() == market);
-            let shares: Vec<String> = shares.map(ShareId::to_string).collect();
-            if !shares.is_empty() {
-                self.ask(Task::Fetch { market, shares })?;
+        let prices = self.price_tasks(shares);
+        let mut due = Vec::new();
+        for share in shares {
+            // The few requests for results in India go only where something new
+            // can be.
+            if share.market() == Market::UnitedStates || self.has_results_due(share)? {
+                due.push(share.clone());
+            }
+        }
+        for task in prices.into_iter().chain(result_tasks(&due)) {
+            self.ask(task)?;
+        }
+        Ok(())
+    }
+
+    fn price_tasks(&self, shares: &[ShareId]) -> Vec<Task> {
+        let has_key = self.known.has(Service::TwelveData);
+        let tasks = by_market(shares).into_iter();
+        let tasks = tasks.map(|(market, shares)| Task::Prices {
+            market,
+            shares,
+            fast: has_key && market == Market::UnitedStates,
+        });
+        tasks.collect()
+    }
+
+    fn asks_fincrux(&self) -> bool {
+        self.known.has(Service::Fincrux) && !self.on_hold
+    }
+
+    fn has_results_due(&self, share: &ShareId) -> Result<bool> {
+        let Some(company) = self.store.find_companies(share.as_str())?.pop() else {
+            return Ok(false);
+        };
+        let listing = listing_of(&self.store, &company)?;
+        results::is_due(&self.store, &listing, self.asks_fincrux(), (self.now)())
+    }
+
+    /// Fetches what is new since the last time: at the start, every hour, and
+    /// after a new key.
+    fn fetch_missing(&mut self) -> Result<()> {
+        let now = (self.now)();
+        let asks_fincrux = self.asks_fincrux();
+        let Behind {
+            mut prices,
+            mut results,
+            mut comparisons,
+        } = self.list.behind(&self.store, asks_fincrux, now)?;
+        let last = |share: &ShareId| sync::last_complete_day(share.market(), now);
+        let today = to_india_time(now).date();
+        let tried = &mut self.tried;
+        prices.retain(|share| tried.insert((Want::Prices, share.clone(), last(share))));
+        results.retain(|share| tried.insert((Want::Results, share.clone(), today)));
+        comparisons.retain(|share| tried.insert((Want::Comparison, share.clone(), last(share))));
+        let mut tasks = self.price_tasks(&prices);
+        tasks.extend(result_tasks(&results));
+        if !comparisons.is_empty() {
+            let shares = comparisons.iter().map(ShareId::to_string).collect();
+            tasks.push(Task::Compare { shares });
+        }
+        for task in tasks {
+            if !self.asked.contains(&task) {
+                self.ask(task)?;
             }
         }
         Ok(())
+    }
+
+    /// What did not work is tried again in an hour.
+    fn forget_trying(&mut self, task: &Task) {
+        let (want, shares) = match task {
+            Task::Prices { shares, .. } => (Want::Prices, shares),
+            Task::Results { shares, .. } => (Want::Results, shares),
+            Task::Compare { shares } => (Want::Comparison, shares),
+            _ => return,
+        };
+        self.tried.retain(|(other, share, _)| {
+            *other != want || !shares.iter().any(|name| name == share.as_str())
+        });
+    }
+
+    /// Asks for the price of today so far of the company on the screen, about
+    /// once a minute while the market is open.
+    fn ask_for_today(&mut self) -> Result<()> {
+        let Some(company) = &self.company else {
+            return Ok(());
+        };
+        let share = &company.summary.share;
+        let is_shown = self.screen.is_about_a_company() && self.opened_at.elapsed() > SETTLED;
+        if self.offline || !is_shown || share.market() != Market::India {
+            return Ok(());
+        }
+        let before = self.today.as_ref().filter(|today| today.share == *share);
+        let Some(wait) = today::wait((self.now)(), before) else {
+            return Ok(());
+        };
+        let wait = wait.max(today::EVERY);
+        let asked = self.today_asked.as_ref();
+        if asked.is_some_and(|(asked, at)| asked == share && at.elapsed() < wait) {
+            return Ok(());
+        }
+        self.today_asked = Some((share.clone(), Instant::now()));
+        let share = share.to_string();
+        self.worker.give(Task::Today { share })
+    }
+
+    /// Whether the worker was asked for prices or results of a share.
+    fn is_coming(&self, want: Want, share: &ShareId) -> bool {
+        self.asked.iter().any(|task| {
+            let shares = match (want, task) {
+                (Want::Prices, Task::Prices { shares, .. })
+                | (Want::Results, Task::Results { shares, .. }) => shares,
+                _ => return false,
+            };
+            shares.iter().any(|name| name == share.as_str())
+        })
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
@@ -248,6 +400,20 @@ impl App {
             self.message = None;
             self.changed = true;
         }
+        if self
+            .notice
+            .is_some_and(|since| since.elapsed() >= self.notice_stays)
+        {
+            self.notice = None;
+            self.changed = true;
+        }
+        if !self.offline && Instant::now() >= self.look_at {
+            self.look_at = Instant::now() + LOOK_AGAIN;
+            if !self.asked.contains(&Task::Lists) {
+                self.ask(Task::Lists)?;
+            }
+        }
+        self.ask_for_today()?;
         let rated = self.list.work_out(&self.store, (self.now)())?;
         self.changed |= rated;
         Ok(rated)
@@ -259,10 +425,20 @@ impl App {
         self.changed = true;
         self.list.reload(&self.store)?;
         if let Some(company) = &self.company {
-            let share = company.summary.share.clone();
+            let (share, had_stars) = (company.summary.share.clone(), company.has_stars());
             self.open(&share)?;
+            if !had_stars && self.screen.is_about_a_company() {
+                self.warn();
+            }
         }
         Ok(())
+    }
+
+    /// Puts the red notice in front of a company with stars.
+    fn warn(&mut self) {
+        let has_stars = self.company.as_ref().is_some_and(Company::has_stars);
+        let is_wanted = has_stars && !self.notice_stays.is_zero();
+        self.notice = is_wanted.then(Instant::now);
     }
 
     fn open(&mut self, share: &ShareId) -> Result<()> {
@@ -286,6 +462,8 @@ impl App {
 
     fn hear(&mut self, news: News) -> Result<()> {
         match news {
+            News::Started(task) | News::Done(task, _) if task.is_silent() => {}
+            News::Today(today) => self.today = Some(today),
             News::Started(task) => self.doing.push(task),
             News::Line(line) => {
                 self.progress = Some(line.clone());
@@ -312,12 +490,24 @@ impl App {
                 self.progress = None;
                 self.doing.retain(|other| *other != task);
                 self.asked.retain(|other| *other != task);
+                if !matches!(result, Ok(Outcome::Good)) {
+                    self.forget_trying(&task);
+                }
+                let has_worked = result.is_ok();
                 self.refresh()?;
                 self.tell_result(&task, result);
-                let is_start = matches!(task, Task::Lists | Task::Import { .. });
-                if is_start && !self.offline {
-                    let behind = self.list.behind(&self.store, (self.now)())?;
-                    self.fetch(&behind)?;
+                let brings_work = match task {
+                    Task::Lists | Task::Import { .. } => true,
+                    // Its prices wait for a second opinion now.
+                    Task::Prices { fast, .. } => fast && has_worked,
+                    Task::Connect(..) => has_worked,
+                    _ => false,
+                };
+                if matches!(task, Task::Connect(..)) {
+                    self.tried.clear();
+                }
+                if brings_work && !self.offline {
+                    self.fetch_missing()?;
                 }
             }
         }
@@ -328,16 +518,18 @@ impl App {
     fn words(&self, task: &Task) -> String {
         match task {
             Task::Lists => "Looking for new shares on the exchanges".to_owned(),
-            Task::Fetch { shares, .. } if shares.len() == 1 => {
-                format!("Fetching the data of {}", self.name_of(&shares[0]))
+            Task::Prices { shares, .. } => format!("Fetching the prices of {}", self.names(shares)),
+            Task::Results { shares, .. } => {
+                format!("Fetching the results of {}", self.names(shares))
             }
-            Task::Fetch { shares, .. } => {
-                format!("Fetching the prices of {} companies", shares.len())
-            }
+            Task::Compare { .. } => "Comparing prices with DoltHub".to_owned(),
+            Task::Today { .. } => "Asking for the price of today".to_owned(),
             Task::Import { files } if files.len() == 1 => "Reading the file".to_owned(),
             Task::Import { files } => format!("Reading {} files", files.len()),
             Task::Export { share } => format!("Writing the files of {}", self.name_of(share)),
-            Task::Connect(_) => "Asking Upstox whether it accepts the token".to_owned(),
+            Task::Connect(service, _) => {
+                format!("Asking {} whether it accepts the key", service.name())
+            }
         }
     }
 
@@ -352,22 +544,24 @@ impl App {
             }
         };
         let (tone, text) = match (task, good) {
-            (Task::Lists, _) => return,
-            (Task::Connect(_), _) => {
-                if self.known == Known::None {
-                    self.known = Known::Saved;
+            (Task::Lists | Task::Compare { .. } | Task::Today { .. }, _) => return,
+            (Task::Connect(service, _), _) => {
+                if !self.known.has(*service) {
+                    self.known.set(*service, Known::Saved);
                 }
-                let text = "Accepted: Upstox is connected, and the token is saved";
-                (Tone::Good, text.to_owned())
+                let name = service.name();
+                let text = format!("Accepted: {name} is connected, and the key is saved");
+                (Tone::Good, text)
             }
-            (Task::Fetch { shares, .. }, true) => {
-                let of = match &shares[..] {
-                    [share] => format!(" of {}", self.name_of(share)),
-                    _ => String::new(),
-                };
-                (Tone::Good, format!("The prices{of} are up to date"))
+            (Task::Prices { shares, .. }, true) => {
+                let names = self.names(shares);
+                (Tone::Good, format!("The prices of {names} are up to date"))
             }
-            (Task::Fetch { .. }, false) => {
+            (Task::Results { shares, .. }, true) => {
+                let names = self.names(shares);
+                (Tone::Good, format!("The results of {names} are up to date"))
+            }
+            (Task::Prices { .. } | Task::Results { .. }, false) => {
                 let text = "Some data could not be fetched; press l to see why";
                 (Tone::Middling, text.to_owned())
             }
@@ -384,6 +578,14 @@ impl App {
         self.say(tone, text);
     }
 
+    /// The name of one company, or how many there are.
+    fn names(&self, shares: &[String]) -> String {
+        match shares {
+            [share] => self.name_of(share),
+            _ => format!("{} companies", shares.len()),
+        }
+    }
+
     fn name_of(&self, share: &str) -> String {
         let found = self.store.find_companies(share).unwrap_or_default().pop();
         found.map_or_else(|| share.to_owned(), |company| company.name)
@@ -394,6 +596,11 @@ impl App {
         self.changed = true;
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             self.quit |= key.code == KeyCode::Char('c');
+            return;
+        }
+        // These would do something that nobody expects of closing a notice.
+        let only_closes = matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' '));
+        if self.notice.take().is_some() && only_closes {
             return;
         }
         if let Err(error) = self.act_on(key.code) {
@@ -407,18 +614,37 @@ impl App {
         let result = match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => self.click(mouse.column, mouse.row),
             MouseEventKind::Drag(MouseButton::Left) => {
-                let Some(chart) = self.dragged else {
+                let Some(company) = &self.company else {
                     return;
                 };
-                self.point_at_day(mouse.column, chart);
+                if !self.charts.drag(mouse.column, company) {
+                    return;
+                }
                 Ok(())
             }
-            MouseEventKind::Up(MouseButton::Left) => {
-                self.dragged = None;
+            MouseEventKind::Down(MouseButton::Right) => {
+                let had_notice = self.notice.take().is_some();
+                let spot = self.spots.at(mouse.column, mouse.row);
+                let is_chart = spot.is_some_and(|(_, spot)| spot == Spot::Chart);
+                if is_chart && !had_notice {
+                    self.charts.measure_from(mouse.column);
+                } else if !had_notice {
+                    return;
+                }
+                Ok(())
+            }
+            MouseEventKind::Drag(MouseButton::Right) => {
+                if !self.charts.measure_to(mouse.column) {
+                    return;
+                }
+                Ok(())
+            }
+            MouseEventKind::Up(_) => {
+                self.charts.release();
                 return;
             }
-            MouseEventKind::ScrollUp => self.turn_wheel(KeyCode::Up),
-            MouseEventKind::ScrollDown => self.turn_wheel(KeyCode::Down),
+            MouseEventKind::ScrollUp => self.turn_wheel(KeyCode::Up, mouse),
+            MouseEventKind::ScrollDown => self.turn_wheel(KeyCode::Down, mouse),
             _ => return,
         };
         self.changed = true;
@@ -428,8 +654,8 @@ impl App {
     }
 
     fn click(&mut self, column: u16, row: u16) -> Result<()> {
-        self.dragged = None;
-        let Some((area, spot)) = self.spots.at(column, row) else {
+        self.notice = None;
+        let Some((_, spot)) = self.spots.at(column, row) else {
             return Ok(());
         };
         match spot {
@@ -440,6 +666,17 @@ impl App {
             }
             Spot::Key(key) => self.act_on(key)?,
             Spot::Search => self.list.typing = true,
+            Spot::Field(row) => {
+                if let Some(connect) = &mut self.connect {
+                    connect.pick(row);
+                }
+            }
+            Spot::Page(row) => {
+                if let Some(connect) = &mut self.connect {
+                    connect.pick(row);
+                    self.fulfil(Wish::OpenPage(Service::ALL[row]))?;
+                }
+            }
             Spot::Folder if self.imports.typing.is_none() => {
                 self.act_on(KeyCode::Char('f'))?;
             }
@@ -457,9 +694,11 @@ impl App {
                 }
             }
             Spot::Chart => {
-                self.dragged = Some(area);
-                self.point_at_day(column, area);
+                if let Some(company) = &self.company {
+                    self.charts.press(column, company);
+                }
             }
+            Spot::Range(range) => self.charts.show(range),
             Spot::Folder | Spot::Cover => {}
         }
         Ok(())
@@ -472,16 +711,8 @@ impl App {
         self.connect = None;
     }
 
-    fn point_at_day(&mut self, column: u16, chart: Rect) {
-        if let Some(company) = &self.company
-            && self.screen == Screen::Charts
-        {
-            self.charts.point_at(column, chart, company);
-        }
-    }
-
-    /// Moves in a list or in the messages. On a chart, up is back in time.
-    fn turn_wheel(&mut self, key: KeyCode) -> Result<()> {
+    /// Moves in a list or in the messages. On a chart, up comes closer.
+    fn turn_wheel(&mut self, key: KeyCode, mouse: MouseEvent) -> Result<()> {
         if self.log_open.is_some() {
             for _ in 0..WHEEL_LINES {
                 self.act_on(key)?;
@@ -495,8 +726,14 @@ impl App {
             (Screen::Watchlist, _) => self.list.step(key),
             // Here the keys go to another company, which nobody expects of it.
             (Screen::Overview, _) => {}
-            (Screen::Charts, KeyCode::Up) => self.act_on_company(KeyCode::Left)?,
-            (Screen::Charts, _) => self.act_on_company(KeyCode::Right)?,
+            (Screen::Charts, _) => {
+                let spot = self.spots.at(mouse.column, mouse.row);
+                let is_there = spot.is_some_and(|(_, spot)| spot == Spot::Chart);
+                let column = is_there.then_some(mouse.column);
+                if let Some(company) = &self.company {
+                    self.charts.zoom(key == KeyCode::Up, column, company);
+                }
+            }
             (Screen::Filings | Screen::Sources, _) => self.act_on_company(key)?,
             (Screen::Import, _) => {
                 self.imports.act_on(key);
@@ -529,7 +766,7 @@ impl App {
         match key {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('l') => self.log_open = Some(0),
-            KeyCode::Char('u') => self.connect = Some(Connect::default()),
+            KeyCode::Char('k') => self.connect = Some(Connect::default()),
             KeyCode::Char(digit @ '1'..='6') => {
                 self.go(Screen::Watchlist.step(digit as usize - '1' as usize))?;
             }
@@ -538,6 +775,8 @@ impl App {
             KeyCode::Esc if self.screen == Screen::Watchlist => {
                 self.list.search("", &self.store)?
             }
+            // First the cross-hair goes, and then the chart.
+            KeyCode::Esc if self.screen == Screen::Charts && self.charts.clear() => {}
             KeyCode::Esc => self.go(Screen::Watchlist)?,
             _ => match self.screen {
                 Screen::Watchlist => self.act_on_list(key)?,
@@ -556,23 +795,24 @@ impl App {
         match wish {
             Wish::Nothing => {}
             Wish::Close => self.connect = None,
-            Wish::OpenPage => {
-                let page = ("Upstox".to_owned(), connect::PAGE.to_owned());
+            Wish::OpenPage(service) => {
+                let page = (service.name().to_owned(), service.page().to_owned());
                 self.worker.open(vec![page]);
             }
-            Wish::Try(token) => {
+            Wish::Try(service, key) => {
                 self.connect = None;
                 self.message = None;
-                self.ask(Task::Connect(token))?;
+                self.ask(Task::Connect(service, key))?;
             }
-            Wish::Forget => {
-                self.connect = None;
-                if self.known == Known::Saved {
-                    if let Some(file) = TokenFile::of_user() {
-                        file.remove().context("cannot remove the saved token")?;
+            Wish::Forget(service) => {
+                if self.known.get(service) == Known::Saved {
+                    self.connect = None;
+                    if let Some(file) = KeyFile::of_user(service) {
+                        file.remove().context("cannot remove the saved key")?;
                     }
-                    self.known = Known::None;
-                    self.say(Tone::Neutral, "The saved token is removed");
+                    self.known.set(service, Known::None);
+                    let text = format!("The saved key of {} is removed", service.name());
+                    self.say(Tone::Neutral, text);
                 }
             }
         }
@@ -591,6 +831,10 @@ impl App {
                     Some(share) => self.open(&share)?,
                     None => self.company = None,
                 }
+                self.opened_at = Instant::now();
+                self.warn();
+            } else if self.screen == Screen::Watchlist {
+                self.warn();
             }
         }
         if screen == Screen::Import {
@@ -602,7 +846,7 @@ impl App {
 
     /// Another company starts at the top of every table.
     fn show_from_start(&mut self) {
-        self.charts.cursor = None;
+        self.charts.start_anew();
         self.filings = TableState::default();
         self.sources = TableState::default();
     }
@@ -767,16 +1011,37 @@ impl App {
             Layout::vertical([gap, line, gap, Constraint::Fill(1), line, line])
                 .areas(area.inner(Margin::new(side, 0)));
         self.draw_header(frame, header);
+        let beyond = self.company.as_ref().map(|company| {
+            let share = &company.summary.share;
+            let last = company.bars.last().map(|bar| bar.day);
+            let today = self.today.as_ref();
+            Beyond {
+                prices_coming: self.is_coming(Want::Prices, share),
+                results_coming: self.is_coming(Want::Results, share),
+                has_key: self.known.has(Service::Fincrux),
+                on_hold: self.on_hold,
+                today: today
+                    .and_then(|today| today.after(share, last))
+                    .map(|(bar, at)| (bar.clone(), at)),
+            }
+        });
+        let beyond = beyond.unwrap_or_default();
+        self.list.coming = self
+            .asked
+            .iter()
+            .filter_map(Task::of_prices)
+            .flatten()
+            .collect();
         let spots = &mut self.spots;
         match self.screen {
             Screen::Watchlist => self.list.draw(frame, body, spots),
             Screen::Import => self.imports.draw(frame, body, spots),
             screen => match &self.company {
                 Some(company) => match screen {
-                    Screen::Overview => overview::draw(frame, body, company),
-                    Screen::Charts => self.charts.draw(frame, body, company, spots),
+                    Screen::Overview => overview::draw(frame, body, company, &beyond),
+                    Screen::Charts => self.charts.draw(frame, body, company, &beyond, spots),
                     Screen::Filings => {
-                        filings::draw(frame, body, company, &mut self.filings, spots);
+                        filings::draw(frame, body, company, &beyond, &mut self.filings, spots);
                     }
                     _ => sources::draw(frame, body, company, &mut self.sources, spots),
                 },
@@ -786,9 +1051,13 @@ impl App {
         self.draw_keys(frame, indent(hints));
         let status = indent(status);
         frame.render_widget(theme::fit(self.status(), status.width), status);
+        if self.notice.is_some() && self.screen.is_about_a_company() {
+            let area = draw_notice(frame, body);
+            self.spots.add(area, Spot::Cover);
+        }
         if let Some(connect) = &self.connect {
             self.spots.add(body, Spot::Cover);
-            connect.draw(frame, body, self.known);
+            connect.draw(frame, body, self.known, self.on_hold, &mut self.spots);
         }
         if let Some(back) = self.log_open {
             self.spots.add(body, Spot::Cover);
@@ -837,19 +1106,13 @@ impl App {
     fn keys(&self) -> &'static [(&'static str, &'static str)] {
         match self.screen {
             _ if self.log_open.is_some() => &[("↑↓", "scroll"), ("Esc", "close")],
-            _ if self.connect.is_some() => match self.known {
-                Known::Saved => &[
-                    ("Enter", "try and save"),
-                    ("Tab", "open the page"),
-                    ("Del", "remove the saved one"),
-                    ("Esc", "close"),
-                ],
-                _ => &[
-                    ("Enter", "try and save"),
-                    ("Tab", "open the page"),
-                    ("Esc", "close"),
-                ],
-            },
+            _ if self.connect.is_some() => &[
+                ("Enter", "try and save"),
+                ("Tab", "open the page"),
+                ("↑↓", "other key"),
+                ("Del", "remove the saved one"),
+                ("Esc", "close"),
+            ],
             Screen::Watchlist if self.list.typing => &[
                 ("↑↓", "move"),
                 ("Enter", "open or add"),
@@ -862,7 +1125,7 @@ impl App {
                 ("a", "add"),
                 ("d", "remove"),
                 ("r", "fetch"),
-                ("u", "connect Upstox"),
+                ("k", "keys"),
                 ("l", "messages"),
                 ("q", "quit"),
             ],
@@ -873,15 +1136,17 @@ impl App {
                 ("e", "PDF, Excel, CSV"),
                 ("r", "fetch"),
                 ("b", "basis"),
+                ("k", "keys"),
                 ("Esc", "watchlist"),
                 ("q", "quit"),
             ],
             Screen::Charts => &[
-                ("y", "one year"),
-                ("t", "three years"),
-                ("m", "maximum"),
-                ("←→", "move along the chart"),
+                ("←→", "day"),
+                ("+-", "zoom"),
+                ("[]", "range"),
+                ("x", "measure"),
                 ("↑↓", "other company"),
+                ("r", "fetch"),
                 ("Esc", "watchlist"),
                 ("q", "quit"),
             ],
@@ -949,13 +1214,67 @@ impl App {
     }
 }
 
+/// What is known about the open company besides what is stored.
+#[derive(Default)]
+struct Beyond {
+    /// Whether they are being fetched.
+    prices_coming: bool,
+    results_coming: bool,
+    /// Whether there is a key for the results of companies in India.
+    has_key: bool,
+    /// Whether they are not used yet, with or without a key.
+    on_hold: bool,
+    /// The price of today so far, and from when it is.
+    today: Option<(DailyBar, Timestamp)>,
+}
+
+/// The shares of each market that has any.
+fn by_market(shares: &[ShareId]) -> Vec<(Market, Vec<String>)> {
+    let markets = [Market::India, Market::UnitedStates].into_iter();
+    let shares = markets.map(|market| {
+        let shares = shares.iter().filter(|share| share.market() == market);
+        (market, shares.map(ShareId::to_string).collect())
+    });
+    shares
+        .filter(|(_, shares): &(_, Vec<String>)| !shares.is_empty())
+        .collect()
+}
+
+fn result_tasks(shares: &[ShareId]) -> impl Iterator<Item = Task> {
+    let shares = by_market(shares).into_iter();
+    shares.map(|(market, shares)| Task::Results { market, shares })
+}
+
+/// The red notice in front of a company with stars. Gives its place.
+fn draw_notice(frame: &mut Frame, body: Rect) -> Rect {
+    let width = body.width.saturating_sub(4).min(74);
+    let height = 7;
+    let area = Rect {
+        x: body.x + (body.width - width) / 2,
+        y: body.y + body.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    let red = Tone::Bad.style();
+    let lines = vec![
+        Line::styled(DOUBLE_CHECK, red).bold(),
+        Line::from(WHY_CHECK),
+        Line::styled("Any key or click closes this.", theme::quiet()),
+    ];
+    let block = theme::panel(Line::styled("Notice", red).bold()).border_style(red);
+    frame.render_widget(Clear, area);
+    let text = Paragraph::new(lines).wrap(Wrap { trim: true });
+    frame.render_widget(text.block(block.style(theme::page())), area);
+    area
+}
+
 /// Moves the picked row of a table with `count` rows.
 fn step_in(table: &mut TableState, key: KeyCode, count: usize) {
     let now = table.selected().unwrap_or(0);
     let last = count.saturating_sub(1);
     let next = match key {
-        KeyCode::Up | KeyCode::Char('k') => now.saturating_sub(1),
-        KeyCode::Down | KeyCode::Char('j') => (now + 1).min(last),
+        KeyCode::Up => now.saturating_sub(1),
+        KeyCode::Down => (now + 1).min(last),
         KeyCode::PageUp => now.saturating_sub(10),
         KeyCode::PageDown => (now + 10).min(last),
         KeyCode::Home => 0,

@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use jiff::{ToSpan, civil::Date};
 use rust_decimal::Decimal;
 
+use super::Measure;
 use crate::{
     AccountingStandard, Basis, Currency, DailyBar, DollarRate, EntityKind, Market, Metric,
     NewerFiling, Period, PeriodLength, StoredFigure,
@@ -25,6 +26,17 @@ pub struct Evidence<'a> {
     pub today: Date,
     /// Set for a share that is listed in the United States.
     pub us: Option<UsShare<'a>>,
+    /// Set when the figures are not from filings but from a data service.
+    pub service: Option<Service>,
+}
+
+/// What a data service said about a company besides its figures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Service {
+    pub name: &'static str,
+    /// What all shares cost when it was asked.
+    pub market_value: Option<Decimal>,
+    pub asked_on: Date,
 }
 
 /// What else has to be known about a share in the United States.
@@ -115,6 +127,9 @@ fn is_restated(stored: &StoredFigure) -> bool {
 pub(super) fn fits(value: Option<Decimal>) -> Found<Decimal> {
     value.ok_or_else(|| "A figure is zero or too large to calculate with".to_owned())
 }
+
+/// The reason for no rating while there are no prices.
+pub const NO_PRICES: &str = "No daily prices are stored";
 
 /// The prices after the last jump, which are all on one scale, and the day of
 /// that jump.
@@ -270,9 +285,40 @@ impl<'a> Facts<'a> {
         Ok(Some(rate))
     }
 
-    /// The profit that belongs to the company's own shareholders.
+    /// The profit that belongs to the company's own shareholders. A data
+    /// service gives the one of the whole group, for every year in the same
+    /// way, so that is what its years are compared by.
     pub fn profit(&self, period: Period) -> Found<&'a StoredFigure> {
+        if self.is_collected() {
+            return self.figure(Metric::NetProfit, period);
+        }
         self.owners(Metric::NetProfitOwners, Metric::NetProfit, period)
+    }
+
+    /// The profit that is set against the equity of the same shareholders.
+    pub fn profit_on_equity(&self, year: Period) -> Found<&'a StoredFigure> {
+        let found = self.figure(Metric::NetProfitOwners, year);
+        match self.evidence.service {
+            None => self.profit(year),
+            Some(service) => found.map_err(|_| {
+                format!(
+                    "{}: {} does not give the part of the owners, and it cannot be worked out",
+                    year.title(),
+                    service.name
+                )
+            }),
+        }
+    }
+
+    /// Whether the figures are from a data service and not from filings.
+    pub fn is_collected(&self) -> bool {
+        self.evidence.service.is_some()
+    }
+
+    /// Whether a rating is given without a measure that cannot be worked out.
+    pub fn may_lack(&self, measure: Measure) -> bool {
+        let of_owners = self.is_collected() && measure == Measure::ReturnOnEquity;
+        measure.may_be_missing() || of_owners
     }
 
     /// The equity that belongs to the company's own shareholders.
@@ -304,16 +350,19 @@ impl<'a> Facts<'a> {
     }
 
     pub fn lost_money(&self) -> bool {
-        let latest = self.years.first();
-        latest.is_some_and(|year| {
-            self.profit(*year)
-                .is_ok_and(|p| p.figure.value < Decimal::ZERO)
-        })
+        let Some(year) = self.years.first() else {
+            return false;
+        };
+        let is_loss = |stored: &StoredFigure| stored.figure.value < Decimal::ZERO;
+        // Minority holders can have a profit while the owners have a loss.
+        let per_share = self.figure(Metric::BasicEps, *year);
+        self.profit(*year).is_ok_and(is_loss)
+            || (self.is_collected() && per_share.is_ok_and(is_loss))
     }
 
     pub fn last_bar(&self) -> Found<&'a DailyBar> {
         let last = self.bars.last();
-        last.ok_or_else(|| "No daily prices are stored".to_owned())
+        last.ok_or_else(|| NO_PRICES.to_owned())
     }
 
     /// The last day and the trading day one year before it.

@@ -3,11 +3,13 @@
 
 use rust_decimal::{Decimal, RoundingStrategy, prelude::ToPrimitive};
 use stockstar_core::{
-    Metric,
+    Market, Metric, SourceKind,
     rating::{Assessment, Factor, FactorScore, Measure, Reading, Score, Verdict},
+    to_india_time,
 };
 
-use super::theme::Tone;
+use super::{Beyond, company::Company, theme::Tone};
+use crate::commands::results::FromService;
 
 pub struct Suggestion {
     pub tone: Tone,
@@ -65,6 +67,49 @@ fn in_short(assessment: &Assessment) -> String {
         _ => "",
     };
     format!("{results_are}, {link} {price_is}.{risk}")
+}
+
+/// How a company in India gets its results from the data service, or why it
+/// does not. There is nothing to say when its files are all there.
+pub fn on_service(company: &Company, beyond: &Beyond) -> Option<(Tone, String)> {
+    if company.market() != Market::India {
+        return None;
+    }
+    let of = SourceKind::Fincrux;
+    if beyond.results_coming {
+        return Some((Tone::Middling, format!("{of} is asked for the results")));
+    }
+    if let Some(service) = &company.service {
+        let on = to_india_time(service.fetched_at).strftime("%d %b %Y");
+        let text = format!("From {of} on {on}, not the official filings");
+        return Some((Tone::Middling, text));
+    }
+    Some(match company.from_service {
+        FromService::NotNeeded | FromService::UpToDate => return None,
+        FromService::NotCovered => (
+            Tone::Neutral,
+            format!("{of} covers only shares on NSE, so this company needs the files"),
+        ),
+        _ if beyond.on_hold => (
+            Tone::Neutral,
+            format!("Results from {of} stay off until they are compared with reports"),
+        ),
+        _ if !beyond.has_key => (
+            Tone::Middling,
+            format!("With a free key of {of} the results come by themselves: press k"),
+        ),
+        FromService::Due => (Tone::Middling, format!("r fetches the results from {of}")),
+        FromService::HasNone(again) => {
+            let again = again.strftime("%d %b %Y");
+            let text = format!("{of} has no results of this company; it is asked again on {again}");
+            (Tone::Neutral, text)
+        }
+        FromService::UsedUp(until) => {
+            let until = to_india_time(until).strftime("%H:%M on %d %b");
+            let text = format!("The free requests to {of} are used up until {until}");
+            (Tone::Middling, text)
+        }
+    })
 }
 
 pub fn points_of(assessment: &Assessment, factor: Factor) -> Option<f64> {

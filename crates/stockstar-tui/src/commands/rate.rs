@@ -15,7 +15,7 @@ use stockstar_store::{CompanySummary, Store};
 
 use super::{
     shares::listing_of,
-    show::{figures_in_force, find, write_heading},
+    show::{NOT_OFFICIAL, figures_in_force, find, known_since, write_heading},
 };
 use crate::{
     Outcome,
@@ -30,18 +30,19 @@ pub fn rate(
     basis: Option<Basis>,
     now: Timestamp,
 ) -> Result<Option<(Basis, Assessment)>> {
-    let Some(kind) = company.entity_kind else {
+    let Some(found) = figures_in_force(store, company, basis, None)? else {
         return Ok(None);
     };
-    let Some((basis, figures)) = figures_in_force(store, company, basis, None)? else {
+    let Some(kind) = found.kind else {
         return Ok(None);
     };
+    let figures = &found.figures;
     let today = to_india_time(now).date();
     let first = today.saturating_sub((YEARS as i64).years());
     let history = store.price_history(&company.share)?;
     let market = company.share.market();
     let listing = listing_of(store, company)?;
-    let rate = match foreign_currency(&figures) {
+    let rate = match foreign_currency(figures) {
         Some(currency) if market == Market::UnitedStates => store.dollar_rate(currency)?,
         _ => None,
     };
@@ -53,15 +54,16 @@ pub fn rate(
     };
     let assessment = assess(&Evidence {
         kind,
-        basis,
-        figures: &figures,
+        basis: found.basis,
+        figures,
         prices: &store.prices_since(&company.share, first)?,
         prices_to: history.as_ref().map(|h| h.asked_to),
         rescaled_on: history.and_then(|h| h.rescaled_on),
         today,
         us: (market == Market::UnitedStates).then_some(us),
+        service: found.asked(),
     });
-    Ok(Some((basis, assessment)))
+    Ok(Some((found.basis, assessment)))
 }
 
 /// The currency of the latest profit, if it is not the one of prices in the
@@ -72,6 +74,12 @@ pub fn foreign_currency(figures: &[StoredFigure]) -> Option<Currency> {
         figures.filter(|f| matches!(f.metric, Metric::NetProfit | Metric::NetProfitOwners));
     let latest = profits.max_by_key(|figure| figure.period.end())?;
     Some(latest.currency).filter(|currency| *currency != Currency::USD)
+}
+
+/// Whether the results behind a rating are from a data service.
+pub fn is_from_service(assessment: &Assessment) -> bool {
+    let mut checks = assessment.checks.iter();
+    checks.any(|check| check.kind == CheckKind::Source)
 }
 
 /// How many measures count, if that is not all of them.
@@ -87,10 +95,16 @@ pub fn all(
     now: Timestamp,
     out: &mut impl Write,
 ) -> Result<Outcome> {
-    let (companies, without): (Vec<_>, Vec<_>) = store
-        .companies()?
-        .into_iter()
-        .partition(|company| company.filings > 0);
+    let (mut companies, mut without) = (Vec::new(), Vec::new());
+    for company in store.companies()? {
+        let has_results = company.filings > 0 || store.collected(&company.share)?.is_some();
+        if has_results {
+            &mut companies
+        } else {
+            &mut without
+        }
+        .push(company);
+    }
     if companies.is_empty() {
         writeln!(
             out,
@@ -120,7 +134,8 @@ pub fn all(
                     check.kind == CheckKind::Freshness && check.state == CheckState::Flagged
                 });
                 let left_out = measures(&assessment);
-                let remarks = cap.into_iter().chain(left_out.as_deref());
+                let service = is_from_service(&assessment).then_some(NOT_OFFICIAL);
+                let remarks = cap.into_iter().chain(service).chain(left_out.as_deref());
                 let remarks = remarks.chain(flags.map(|f| f.detail.as_str()));
                 (
                     stars(*count),
@@ -227,6 +242,9 @@ pub fn one(
         write!(out, ", prices to {day}")?;
     }
     writeln!(out)?;
+    if is_from_service(&assessment) {
+        writeln!(out, "Source of the results: {NOT_OFFICIAL}")?;
+    }
 
     for factor in &assessment.factors {
         let points = factor.points.map_or("-".to_owned(), two_places);
@@ -282,12 +300,11 @@ fn write_sources(assessment: &Assessment, market: Market, out: &mut impl Write) 
         let figure = &stored.figure;
         writeln!(
             out,
-            "  {:<34}{:<22}{:>22}  filed {} v{}  {}",
+            "  {:<34}{:<22}{:>22}  {}  {}",
             figure.metric.label(),
             figure.period.title(),
             amount(figure),
-            stored.filed.date,
-            stored.version,
+            known_since(stored),
             stored.file_name
         )?;
     }

@@ -25,6 +25,10 @@ cannot be imported, add the output of `stockstar inspect FILE`.
 It has to allow programs to use and keep the data, and it should need no account. Please add a
 link to its terms. Services that scrape other websites are not used, and neither is Yahoo Finance.
 
+A free source for results of companies in India that says where its numbers come from is wanted
+most. [Fincrux](docs/data.md#results-from-fincrux) does not say it, so its results need a key of the
+user and are marked as not official.
+
 ## Send a change
 
 1. For anything larger than a small fix, open an issue first, so that nobody works for nothing.

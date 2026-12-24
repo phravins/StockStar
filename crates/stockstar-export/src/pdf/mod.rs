@@ -15,7 +15,7 @@ use krilla::{
     paint::{Fill, FillRule, LineCap, LineJoin, Stroke},
     surface::Surface,
 };
-use page::{GREY, HEIGHT, INK, LEFT, LINE, Mark, Pages, RIGHT, Rgb, WIDTH, YELLOW};
+use page::{GREY, HEIGHT, INK, LEFT, LINE, Mark, Pages, RED, RIGHT, Rgb, WIDTH, YELLOW};
 use stockstar_core::{
     Digits,
     rating::{Verdict, since_last_jump},
@@ -69,6 +69,9 @@ fn failed(reason: &str) -> ExportError {
 fn lay_out(report: &Report, fonts: &Fonts) -> Vec<Vec<Mark>> {
     let mut pages = Pages::new(fonts);
     title(&mut pages, report);
+    if let Some(notice) = report.notice() {
+        pages.paragraph(notice, 8.5, RED);
+    }
     key_numbers(&mut pages, &tables::key_numbers(report), report.digits());
     let (bars, _) = since_last_jump(&report.prices, report.market());
     chart::draw(&mut pages, bars, report.market());
@@ -239,7 +242,7 @@ fn frame(pages: &mut Pages, report: &Report) {
         let page = &mut pages.pages[index];
         page.push(text(LEFT, y, made));
         page.push(text(right, y, number));
-        page.push(text(LEFT, y + 10.0, report.sources().to_owned()));
+        page.push(text(LEFT, y + 10.0, report.sources()));
         if index > 0 {
             page.push(text(LEFT, 42.0, name.clone()));
             page.push(Mark::Line {

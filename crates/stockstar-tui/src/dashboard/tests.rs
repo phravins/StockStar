@@ -1,9 +1,12 @@
 //! Works the dashboard with keys and the mouse and reads what it draws.
 
+mod chart;
+
 use std::sync::mpsc::Receiver;
 
 use ratatui::{Terminal, backend::TestBackend};
 use stockstar_core::{Market, Venue};
+use stockstar_sources::key::Key;
 
 use super::*;
 use crate::commands::rate::tests::{NOW, store_with_results, trade};
@@ -63,7 +66,9 @@ impl Desk {
             .save_listings(Market::UnitedStates, &[there], now())
             .unwrap();
         let (worker, tasks, tell) = Worker::for_tests();
-        let app = App::new(store, worker, now, false).unwrap();
+        let mut app = App::new(store, worker, now, false).unwrap();
+        // The notice has a test of its own.
+        app.notice_stays = Duration::ZERO;
         Self { app, tasks, tell }
     }
 
@@ -149,8 +154,16 @@ impl Desk {
         self.mouse(kind, (20, 10))
     }
 
+    /// What was asked for since the last call, except for today's price.
     fn asked(&self) -> Vec<Task> {
-        self.tasks.try_iter().collect()
+        let tasks = self.tasks.try_iter();
+        tasks.filter(|task| !task.is_silent()).collect()
+    }
+
+    fn done(&mut self, task: Task) -> &mut Self {
+        self.tell.send(News::Done(task, Ok(Outcome::Good))).unwrap();
+        self.screen();
+        self
     }
 }
 
@@ -236,32 +249,6 @@ fn the_overview_explains_the_stars() {
 }
 
 #[test]
-fn the_charts_follow_the_pointer() {
-    let mut desk = Desk::rated();
-    desk.press("3");
-    let screen = desk.screen();
-    has(
-        &screen,
-        &[
-            "EXAMPLEIND  ₹100.00  22 Dec 2026",
-            "200-day average",
-            "worst 0.0%",
-            "4,600",
-            "Dec 2024",
-        ],
-    );
-    desk.key(KeyCode::Left).key(KeyCode::Left);
-    has(&desk.screen(), &["18 Dec 2026", "200-day average ₹100.00"]);
-    desk.key(KeyCode::Right).key(KeyCode::Right);
-    has(&desk.screen(), &["22 Dec 2026"]);
-    desk.key(KeyCode::Home);
-    has(&desk.screen(), &["23 Dec 2024"]);
-    // A shorter range moves the pointer to its first day.
-    desk.press("y");
-    has(&desk.screen(), &["22 Dec 2025  "]);
-}
-
-#[test]
 fn filings_and_sources_name_the_file() {
     let mut desk = Desk::rated();
     desk.press("4");
@@ -317,11 +304,14 @@ fn a_search_finds_shares_and_adds_them() {
         desk.key(KeyCode::Backspace);
     }
     desk.key(KeyCode::Enter);
-    let wanted = Task::Fetch {
+    let wanted = Task::Prices {
         market: Market::India,
         shares: vec!["INE0OTHER012".into()],
+        fast: false,
     };
-    assert_eq!(desk.asked(), [wanted]);
+    assert_eq!(desk.asked(), std::slice::from_ref(&wanted));
+    has(&desk.line("OTHERCO"), &["Prices on their way"]);
+    desk.done(wanted);
     has(&desk.line("OTHERCO"), &["No prices yet"]);
     // It is picked, so the next key is about it.
     desk.press("d");
@@ -365,7 +355,7 @@ fn work_in_the_background_is_reported() {
     desk.tell.send(News::Line("one line".into())).unwrap();
     has(
         &desk.screen(),
-        &["Fetching the data of Example Industries Limited  one line"],
+        &["Fetching the prices of Example Industries Limited  one line"],
     );
     let failed = anyhow::anyhow!("no connection");
     desk.tell
@@ -469,32 +459,54 @@ fn tab_goes_round_and_control_c_leaves() {
 fn prices_are_fetched_market_by_market_after_the_lists() {
     let mut desk = Desk::rated();
     desk.press("aexample corp").key(KeyCode::Enter);
-    let there = Task::Fetch {
+    let shares = vec!["US:EXMP".to_owned()];
+    let prices = Task::Prices {
         market: Market::UnitedStates,
-        shares: vec!["US:EXMP".into()],
+        shares: shares.clone(),
+        fast: false,
     };
-    assert_eq!(desk.asked(), std::slice::from_ref(&there));
+    let results = Task::Results {
+        market: Market::UnitedStates,
+        shares,
+    };
+    let there = [prices.clone(), results.clone()];
+    assert_eq!(desk.asked(), there);
+    has(&desk.line("EXMP"), &["EXAMPLE CORP", "Prices on their way"]);
+    desk.press("2");
     has(
-        &desk.line("EXMP"),
-        &["EXAMPLE CORP", "No rating", "No prices yet"],
+        &desk.screen(),
+        &[
+            "One moment, the stars follow",
+            "Prices and results are being fetched.",
+            "Results are on their way",
+        ],
     );
-    // The prices of the first company are complete.
-    let done = News::Done(there.clone(), Ok(Outcome::Good));
-    desk.tell.send(done).unwrap();
+    desk.press("1").done(prices);
     has(
         &desk.screen(),
         &["The prices of EXAMPLE CORP are up to date"],
     );
-    let lists = News::Done(Task::Lists, Ok(Outcome::Good));
-    desk.tell.send(lists).unwrap();
+    desk.done(results);
+    // The prices of the first company are complete.
+    desk.done(Task::Lists);
+    assert_eq!(desk.asked(), there);
+    for task in &there {
+        desk.done(task.clone());
+    }
+    // An hour later there is nothing new, so nobody asks again.
+    desk.app.look_at = Instant::now();
     desk.screen();
-    assert_eq!(desk.asked(), [there]);
+    assert_eq!(desk.asked(), [Task::Lists]);
+    desk.done(Task::Lists);
+    assert_eq!(desk.asked(), []);
     desk.press("r");
-    let here = Task::Fetch {
+    let here = Task::Prices {
         market: Market::India,
         shares: vec!["INE0SYNTH010".into()],
+        fast: false,
     };
-    assert_eq!(desk.asked(), [here]);
+    let [prices, results] = there;
+    assert_eq!(desk.asked(), [here, prices, results]);
 }
 
 #[test]
@@ -529,12 +541,13 @@ fn a_share_is_found_and_added_with_the_mouse() {
     desk.click("OTHERCO");
     assert_eq!(desk.asked(), []);
     desk.click("OTHERCO");
-    let wanted = Task::Fetch {
+    let wanted = Task::Prices {
         market: Market::India,
         shares: vec!["INE0OTHER012".into()],
+        fast: false,
     };
     assert_eq!(desk.asked(), [wanted]);
-    has(&desk.line("OTHERCO"), &["No prices yet"]);
+    has(&desk.line("OTHERCO"), &["Prices on their way"]);
 }
 
 #[test]
@@ -606,45 +619,7 @@ fn a_click_on_a_key_at_the_bottom_is_that_key() {
 }
 
 #[test]
-fn a_click_on_the_chart_points_at_that_day() {
-    let mut desk = Desk::rated();
-    desk.press("3m");
-    let press = MouseEventKind::Down(MouseButton::Left);
-    let drag = MouseEventKind::Drag(MouseButton::Left);
-    let days = desk.app.company.as_ref().unwrap().bars.len();
-    for window in WINDOWS {
-        desk.size(window.0, window.1);
-        let spots = (0..window.1).find_map(|row| {
-            let mut columns = (0..window.0).filter_map(|column| desk.app.spots.at(column, row));
-            columns.find(|(_, spot)| *spot == Spot::Chart)
-        });
-        let (chart, _) = spots.unwrap();
-        desk.mouse(press, (chart.left(), chart.y));
-        assert_eq!(desk.app.charts.cursor, Some(days - 1), "{window:?}");
-        desk.mouse(drag, (chart.right() - 1, chart.y));
-        assert_eq!(desk.app.charts.cursor, Some(0), "{window:?}");
-        // Beyond the end it stays there, until the button is let go.
-        desk.mouse(drag, (0, 0));
-        assert_eq!(desk.app.charts.cursor, Some(days - 1));
-        desk.mouse(MouseEventKind::Up(MouseButton::Left), (0, 0));
-        desk.mouse(drag, (chart.right() - 1, chart.y));
-        assert_eq!(desk.app.charts.cursor, Some(days - 1));
-        // The upright line is drawn where the click was. The price never
-        // changes here, so nothing else is in the top line of the chart.
-        for part in 1..4 {
-            let column = chart.x + chart.width * part / 4;
-            desk.mouse(press, (column, chart.y));
-            let screen = desk.size(window.0, window.1);
-            let line = screen.lines().nth(usize::from(chart.y)).unwrap();
-            let is_dots = |letter: char| ('\u{2801}'..='\u{28ff}').contains(&letter);
-            let drawn = line.chars().position(is_dots);
-            assert_eq!(drawn, Some(usize::from(column)), "{window:?}\n{screen}");
-        }
-    }
-}
-
-#[test]
-fn the_wheel_moves_in_lists_messages_and_charts() {
+fn the_wheel_moves_in_lists_and_messages() {
     use MouseEventKind::{ScrollDown, ScrollUp};
     let mut desk = Desk::rated();
     desk.press("aother").key(KeyCode::Enter);
@@ -654,10 +629,6 @@ fn the_wheel_moves_in_lists_messages_and_charts() {
     // It does not change the company by accident.
     desk.press("2").wheel(ScrollDown);
     assert_eq!(symbol(&desk).as_deref(), Some("EXAMPLEIND"));
-    desk.press("3").wheel(ScrollUp).wheel(ScrollUp);
-    assert_eq!(desk.app.charts.cursor, Some(2));
-    desk.wheel(ScrollDown);
-    assert_eq!(desk.app.charts.cursor, Some(1));
     desk.press("5").screen();
     desk.wheel(ScrollDown);
     assert_eq!(desk.app.sources.selected(), Some(1));
@@ -692,6 +663,88 @@ fn moving_the_mouse_draws_nothing_anew() {
 }
 
 #[test]
+fn the_red_notice_stands_for_ten_seconds_and_a_line_stays() {
+    assert_eq!(NOTICE_STAYS, Duration::from_secs(10));
+    let mut desk = Desk::rated();
+    desk.app.notice_stays = NOTICE_STAYS;
+    let is_shown = |desk: &mut Desk| desk.screen().contains("Any key or click closes this");
+    assert!(!is_shown(&mut desk));
+    desk.key(KeyCode::Enter);
+    has(&desk.screen(), &["Double-check before you invest.", WHY]);
+    // These keys only close it.
+    desk.key(KeyCode::Esc);
+    assert!(!is_shown(&mut desk));
+    assert_eq!(desk.app.screen, Screen::Overview);
+    has(&desk.screen(), &["Double-check before you invest."]);
+    // It comes once for each time that a company is opened.
+    desk.press("345");
+    assert!(!is_shown(&mut desk));
+    desk.press("1").key(KeyCode::Enter);
+    assert!(is_shown(&mut desk));
+    // Any other key does what it does everywhere.
+    desk.press("3");
+    assert!(!is_shown(&mut desk));
+    assert_eq!(desk.app.screen, Screen::Charts);
+    desk.press("12");
+    let tab = desk.place("4 Filings", (130, 40));
+    desk.mouse(MouseEventKind::Down(MouseButton::Left), tab);
+    assert!(!is_shown(&mut desk));
+    // It goes by itself.
+    desk.press("12");
+    assert!(is_shown(&mut desk));
+    desk.app.notice = Instant::now().checked_sub(NOTICE_STAYS);
+    assert!(!is_shown(&mut desk));
+    for window in WINDOWS {
+        desk.press("12");
+        let screen = desk.size(window.0, window.1);
+        has(&screen, &["Notice", "Any key or click closes this"]);
+    }
+    // A company without stars needs none.
+    let mut desk = Desk::new(store_with_results(460));
+    desk.app.notice_stays = NOTICE_STAYS;
+    desk.press("2");
+    let screen = desk.screen();
+    assert!(!screen.contains("Double-check"));
+}
+
+const WHY: &str = "Stars come from fixed rules and can be wrong.";
+
+#[test]
+fn the_price_of_today_is_shown_as_not_final() {
+    let mut desk = Desk::rated();
+    desk.press("2").screen();
+    let share: ShareId = "INE0SYNTH010".parse().unwrap();
+    let price = |raw: &str| raw.parse().unwrap();
+    let bar = |day: &str, close: &str| DailyBar {
+        day: day.parse().unwrap(),
+        open: price(close),
+        high: price(close),
+        low: price(close),
+        close: price(close),
+        volume: 1,
+    };
+    let at: Timestamp = "2026-12-23T09:02:00Z".parse().unwrap();
+    let mut tell = |share: &ShareId, bar: DailyBar| {
+        let (share, bar) = (share.clone(), Some(bar));
+        let today = News::Today(Today { share, bar, at });
+        desk.tell.send(today).unwrap();
+        desk.screen()
+    };
+    let screen = tell(&share, bar("2026-12-23", "101.5"));
+    has(
+        &screen,
+        &["Today ₹101.50  +1.5% at 14:32, not final", "★★★★☆"],
+    );
+    // On the day of a split there is nothing to compare it with.
+    let screen = tell(&share, bar("2026-12-23", "10"));
+    has(&screen, &["Today ₹10.00 at 14:32"]);
+    // The finished day takes its place, and other companies have their own.
+    assert!(!tell(&share, bar("2026-12-22", "101")).contains("not final"));
+    let other = "INE0OTHER012".parse().unwrap();
+    assert!(!tell(&other, bar("2026-12-23", "101")).contains("not final"));
+}
+
+#[test]
 fn a_file_is_imported_with_the_mouse() {
     let folder = tempfile::tempdir().unwrap();
     for name in ["a.xml", "b.xml"] {
@@ -710,56 +763,118 @@ fn a_file_is_imported_with_the_mouse() {
 }
 
 #[test]
-fn a_token_is_pasted_tried_and_never_shown() {
+fn a_key_is_pasted_tried_and_never_shown() {
     let mut desk = Desk::rated();
-    desk.click("u connect Upstox");
-    has(&desk.screen(), &["Connect Upstox", "No token is saved yet"]);
+    desk.click("k keys");
+    let screen = desk.screen();
+    has(
+        &screen,
+        &["Twelve Data", "Fincrux", "twelvedata.com/register"],
+    );
+    assert_eq!(screen.matches("no key yet").count(), 2);
     // Letters go into the field, also those that are keys elsewhere.
     desk.press("quit-made.up1").key(KeyCode::Backspace);
     let screen = desk.screen();
     has(&screen, &["••••••••••••▏ 12 letters"]);
     assert!(!screen.contains("quit-made") && !desk.app.quit);
     desk.key(KeyCode::Enter);
-    let token = Token::new("quit-made.up").unwrap();
-    let task = Task::Connect(token);
+    let task = Task::Connect(Service::TwelveData, Key::new("quit-made.up").unwrap());
     assert_eq!(desk.asked(), std::slice::from_ref(&task));
     desk.tell.send(News::Started(task.clone())).unwrap();
-    has(&desk.screen(), &["Asking Upstox whether it accepts"]);
-    let error = stockstar_sources::upstox::UpstoxError::BadToken;
+    has(&desk.screen(), &["Asking Twelve Data whether it accepts"]);
+    let error = stockstar_sources::twelvedata::TwelveDataError::BadKey;
     let refused = News::Done(task.clone(), Err(error.into()));
     desk.tell.send(refused).unwrap();
-    has(&desk.screen(), &["Upstox does not accept the token"]);
-    assert_eq!(desk.app.known, Known::None);
-    desk.tell.send(News::Done(task, Ok(Outcome::Good))).unwrap();
-    has(&desk.screen(), &["Accepted: Upstox is connected"]);
+    has(&desk.screen(), &["Twelve Data does not accept the key"]);
+    assert_eq!(desk.app.known, KnownKeys::default());
+    desk.done(task);
+    has(&desk.screen(), &["Accepted: Twelve Data is connected"]);
     desk.press("l");
     assert!(!desk.screen().contains("quit-made"));
-    desk.key(KeyCode::Esc).press("u");
-    has(&desk.screen(), &["A token is saved. A new one replaces it"]);
+    desk.key(KeyCode::Esc).press("k");
+    let line = desk.line("a key is saved; a new one replaces it");
+    has(&line, &["›"]);
+    // From now on the prices come from there.
+    desk.key(KeyCode::Esc);
+    desk.press("aexample corp").key(KeyCode::Enter);
+    let is_fast = |task: &Task| matches!(task, Task::Prices { fast: true, .. });
+    assert!(desk.asked().iter().any(is_fast));
 }
 
 #[test]
-fn the_field_for_a_token_fits_and_closes() {
+fn a_new_key_for_results_in_india_is_used_at_once() {
+    let mut desk = Desk::rated();
+    desk.press("aother").key(KeyCode::Enter).screen();
+    desk.asked();
+    desk.press("2");
+    has(&desk.screen(), &["With a free key of Fincrux", "press k"]);
+    desk.press("k").click("Fincrux").press("made-up");
+    has(&desk.line("7 letters"), &["›"]);
+    desk.key(KeyCode::Enter);
+    let task = Task::Connect(Service::Fincrux, Key::new("made-up").unwrap());
+    assert_eq!(desk.asked(), std::slice::from_ref(&task));
+    desk.done(task);
+    let wanted = Task::Results {
+        market: Market::India,
+        shares: vec!["INE0SYNTH010".into(), "INE0OTHER012".into()],
+    };
+    assert_eq!(desk.asked(), [wanted]);
+    has(&desk.screen(), &["Fincrux is asked for the results"]);
+}
+
+#[test]
+fn results_from_fincrux_are_not_asked_for_while_they_are_on_hold() {
+    let mut desk = Desk::rated();
+    desk.app.on_hold = true;
+    desk.press("aother").key(KeyCode::Enter).screen();
+    desk.asked();
+    desk.press("2");
+    let why = "Results from Fincrux stay off until they are compared";
+    has(&desk.screen(), &[why]);
+    desk.press("k").click("Fincrux").press("made-up");
+    has(&desk.screen(), &["results in India, off until compared"]);
+    desk.key(KeyCode::Enter);
+    let task = Task::Connect(Service::Fincrux, Key::new("made-up").unwrap());
+    assert_eq!(desk.asked(), std::slice::from_ref(&task));
+    desk.done(task);
+    has(&desk.screen(), &[why]);
+    desk.press("r");
+    let asked = desk.asked();
+    assert!(
+        !asked
+            .iter()
+            .any(|task| matches!(task, Task::Results { .. })),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn the_fields_for_the_keys_fit_and_close() {
     let mut desk = Desk::rated();
     for window in WINDOWS {
-        desk.press("u").press(&"x".repeat(500));
+        desk.press("k").press(&"x".repeat(500));
         let screen = desk.size(window.0, window.1);
         has(
             &screen,
-            &["Paste it here", "500 letters", "to Upstox only."],
+            &[
+                "500 letters",
+                "twelvedata.com/register",
+                "fincrux.org",
+                "to its own service only.",
+            ],
         );
         // Nothing behind it can be clicked or moved.
         let picked = desk.app.list.picked_company().unwrap().share.clone();
-        desk.click_in("Paste it here", window);
+        desk.click_in("Copy the key there", window);
         desk.wheel(MouseEventKind::ScrollDown);
         assert_eq!(desk.app.list.picked_company().unwrap().share, picked);
         desk.click_in("Esc close", window);
         assert!(desk.app.connect.is_none(), "{window:?}");
     }
-    desk.press("u").key(KeyCode::Enter);
+    desk.press("k").key(KeyCode::Enter);
     has(&desk.screen(), &["There is nothing in the field yet"]);
     desk.press("two words").key(KeyCode::Enter);
-    has(&desk.screen(), &["That is no token"]);
+    has(&desk.screen(), &["That is no key"]);
     desk.click("2 Overview");
     assert!(desk.app.connect.is_none() && desk.asked().is_empty());
     assert_eq!(desk.app.screen, Screen::Overview);

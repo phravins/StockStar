@@ -70,12 +70,13 @@ stockstar
 ```
 
 opens the [dashboard](docs/dashboard.md). Press `a`, type the name of a company and press
-Enter: its prices come by themselves. Enter opens it, `3` shows its charts, `e` writes a PDF,
+Enter: its prices come by themselves. Enter opens it, `3` shows its chart, `k` takes a
+[free key](docs/dashboard.md#keys) for faster prices, `e` writes a PDF,
 an Excel file and CSV files, and `q` leaves.
 
 | Rating | Charts |
 | --- | --- |
-| ![The rating of a company and what it is made of](docs/images/dashboard-overview.png) | ![Price, fall from the highest price, revenue and profit](docs/images/dashboard-charts.png) |
+| ![The rating of a company and what it is made of](docs/images/dashboard-overview.png) | ![Candles, volume, fall from the highest price, revenue and profit](docs/images/dashboard-charts.png) |
 
 The same with commands:
 

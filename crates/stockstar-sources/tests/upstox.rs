@@ -11,7 +11,7 @@ use std::{
 use fake_server::FakeServer;
 use jiff::civil::Date;
 use stockstar_core::{Isin, PriceFetch};
-use stockstar_sources::upstox::{Exchange, Token, Upstox, UpstoxError};
+use stockstar_sources::upstox::{Exchange, Upstox, UpstoxError};
 
 const NO_PRICES: &str = r#"{"status":"success","data":{"candles":[]}}"#;
 const NO_GAP: Duration = Duration::from_millis(1);
@@ -142,48 +142,22 @@ async fn other_addresses_must_use_https() {
     assert!(matches!(result, Err(UpstoxError::Network(_))));
 }
 
-const REFUSED: &str = r#"{"status":"error","errors":[{"errorCode":"UDAPI100050","message":"Invalid token used to access API"}]}"#;
-
 #[tokio::test]
-async fn a_token_is_sent_for_results_and_not_for_prices() {
-    let server = FakeServer::start(|path| match path.contains("/fundamentals/") {
-        true => (200, r#"{"status":"success","data":{}}"#.into()),
-        false => (200, NO_PRICES.into()),
-    })
-    .await;
+async fn todays_price_is_only_the_one_of_today() {
+    let body = r#"{"status":"success","data":{"candles":[["2025-01-02T00:00:00+05:30",10.5,12,9,11,5,0]]}}"#;
+    let server = FakeServer::start(move |_| (200, body.into())).await;
     let upstox = Upstox::for_tests(&server.address, NO_GAP).unwrap();
-    assert_eq!(upstox.try_token().await, Err(UpstoxError::NoToken));
-    assert!(server.take_requests().is_empty());
-
-    let upstox = upstox.with_token(Token::new("made-up"));
-    upstox.try_token().await.unwrap();
-    assert_eq!(server.take_tokens(), ["Bearer made-up"]);
-    let two = TWO_DAYS.map(day);
-    upstox
-        .daily_prices(Exchange::Nse, &share(), two[0], two[1])
-        .await
-        .unwrap();
-    assert!(server.take_tokens().is_empty());
-}
-
-#[tokio::test]
-async fn a_token_that_is_not_accepted_is_named_but_not_shown() {
-    let server = FakeServer::start(|_| (401, REFUSED.into())).await;
-    let upstox = Upstox::for_tests(&server.address, NO_GAP).unwrap();
-    let upstox = upstox.with_token(Token::new("made-up"));
-    let error = upstox.try_token().await.unwrap_err();
-    assert_eq!(error, UpstoxError::BadToken);
-    assert!(!format!("{error} {error:?}").contains("made-up"));
-    // It is asked once: the answer would not change.
-    assert_eq!(server.take_requests().len(), 1);
-}
-
-#[tokio::test]
-async fn no_network_error_shows_the_token() {
-    // Nothing listens there.
-    let upstox = Upstox::for_tests("http://127.0.0.1:9", NO_GAP).unwrap();
-    let upstox = upstox.with_token(Token::new("made-up"));
-    let error = upstox.try_token().await.unwrap_err();
-    assert!(matches!(error, UpstoxError::Network(_)), "{error:?}");
-    assert!(!format!("{error} {error:?}").contains("made-up"));
+    let bar = upstox
+        .today(Exchange::Bse, &share(), day("2025-01-02"))
+        .await;
+    assert_eq!(bar.unwrap().unwrap().close.to_string(), "11");
+    assert_eq!(
+        server.take_requests(),
+        ["/v3/historical-candle/intraday/BSE_EQ%7CINE0SYNTH010/days/1"]
+    );
+    // On a holiday it still has the prices of the day before.
+    let bar = upstox
+        .today(Exchange::Bse, &share(), day("2025-01-03"))
+        .await;
+    assert_eq!(bar.unwrap(), None);
 }

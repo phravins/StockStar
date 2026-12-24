@@ -11,8 +11,13 @@ use std::{
 
 use anyhow::{Context, Result};
 use jiff::Timestamp;
-use stockstar_core::{Market, clean_text};
-use stockstar_sources::upstox::{Token, TokenFile, Upstox};
+use stockstar_core::{Basis, Listing, Market, SourceKind, clean_text, to_india_time};
+use stockstar_sources::{
+    fincrux::{Fincrux, FincruxError},
+    key::{Key, KeyFile, Service},
+    twelvedata::TwelveData,
+    upstox::{Exchange, Upstox},
+};
 use stockstar_store::Store;
 
 use crate::{
@@ -21,10 +26,11 @@ use crate::{
         export,
         import::{Imported, import_one, is_no_result},
         prices::{self, Sources},
-        results::open_all,
+        results::{self, FromService, open_all},
         shares,
     },
-    wait,
+    dashboard::today::Today,
+    sync, wait,
 };
 
 /// Work for a thread.
@@ -32,10 +38,25 @@ use crate::{
 pub enum Task {
     /// Get the lists of shares if they are missing or old.
     Lists,
-    /// Fetch the missing prices of these shares, and results from the SEC.
-    Fetch {
+    /// Fetch the missing prices of these shares.
+    Prices {
         market: Market,
         shares: Vec<String>,
+        /// Whether the user has a key for the fast source.
+        fast: bool,
+    },
+    /// Fetch the results of these companies.
+    Results {
+        market: Market,
+        shares: Vec<String>,
+    },
+    /// Compare the prices of these shares with a second source.
+    Compare {
+        shares: Vec<String>,
+    },
+    /// Ask for the price of today so far of a share in India.
+    Today {
+        share: String,
     },
     Import {
         files: Vec<PathBuf>,
@@ -44,9 +65,45 @@ pub enum Task {
     Export {
         share: String,
     },
-    /// Try a token of Upstox, and save it when it is accepted.
-    Connect(Token),
+    /// Try a key, and save it when it is accepted.
+    Connect(Service, Key),
 }
+
+impl Task {
+    /// What has to wait for each other, because a source allows only so many
+    /// requests. Everything else goes on side by side.
+    fn lane(&self) -> usize {
+        match self {
+            Self::Lists | Self::Import { .. } | Self::Export { .. } => 0,
+            Self::Today { .. } | Self::Connect(..) => 1,
+            Self::Results { market, .. } => match market {
+                Market::India => 2,
+                Market::UnitedStates => 3,
+            },
+            Self::Prices { market, fast, .. } => match (market, fast) {
+                (Market::India, _) => 4,
+                (Market::UnitedStates, true) => 5,
+                (Market::UnitedStates, false) => 6,
+            },
+            Self::Compare { .. } => 7,
+        }
+    }
+
+    /// The shares whose prices it fetches.
+    pub fn of_prices(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Prices { shares, .. } => Some(shares.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether it is done without a word, because it comes every minute.
+    pub fn is_silent(&self) -> bool {
+        matches!(self, Self::Today { .. })
+    }
+}
+
+const LANES: usize = 8;
 
 /// What became of one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,15 +126,14 @@ pub enum News {
         account: Vec<String>,
     },
     Done(Task, Result<Outcome>),
+    /// The price of today so far.
+    Today(Today),
     /// Whether the browser could be started.
     Opened(bool),
 }
 
 pub struct Worker {
-    tasks: Sender<Task>,
-    /// Prices from the United States take minutes, and nothing else is to wait
-    /// for them.
-    slow_tasks: Sender<Task>,
+    lanes: Vec<Sender<Task>>,
     news: Receiver<News>,
     /// For work that needs neither the database nor a turn.
     teller: Sender<News>,
@@ -86,9 +142,9 @@ pub struct Worker {
 impl Worker {
     pub fn start(database: &Path) -> Result<Self> {
         let (teller, news) = channel();
+        let lanes = (0..LANES).map(|_| start_thread(database, teller.clone()));
         Ok(Self {
-            tasks: start_thread(database, teller.clone())?,
-            slow_tasks: start_thread(database, teller.clone())?,
+            lanes: lanes.collect::<Result<_>>()?,
             news,
             teller,
         })
@@ -102,8 +158,7 @@ impl Worker {
         let (teller, news) = channel();
         let tell = teller.clone();
         let worker = Self {
-            slow_tasks: tasks.clone(),
-            tasks,
+            lanes: vec![tasks; LANES],
             news,
             teller,
         };
@@ -112,11 +167,8 @@ impl Worker {
 
     pub fn give(&self, task: Task) -> Result<()> {
         let stopped = "the work in the background has stopped; please start StockStar again";
-        let tasks = match &task {
-            Task::Fetch { market, .. } if *market == Market::UnitedStates => &self.slow_tasks,
-            _ => &self.tasks,
-        };
-        tasks.send(task).ok().context(stopped)
+        let lane = &self.lanes[task.lane()];
+        lane.send(task).ok().context(stopped)
     }
 
     pub fn news(&self) -> Option<News> {
@@ -168,9 +220,41 @@ fn work(store: &mut Store, task: &Task, tell: &Sender<News>) -> Result<Outcome> 
                 Ok(Outcome::Good)
             })
         }
-        Task::Fetch { shares, .. } => {
-            let fetch = prices::fetch(store, Sources::new()?, shares, false, None, now, &mut out);
+        Task::Prices { shares, fast, .. } => {
+            let mut sources = Sources::new()?;
+            sources.twelvedata = sources.twelvedata.filter(|_| *fast);
+            let shares = found(store, shares)?;
+            let shares = &shares[..];
+            let fetch = prices::fetch_prices(store, sources, shares, false, None, now, &mut out);
             wait(fetch)
+        }
+        Task::Results { shares, .. } => {
+            let (sources, shares) = (Sources::new()?, found(store, shares)?);
+            wait(results::fetch(store, &sources, &shares, now, &mut out))
+        }
+        Task::Compare { shares } => {
+            let (sources, shares) = (Sources::new()?, found(store, shares)?);
+            let compare = sync::compare_later(store, &sources.dolthub, &shares, &mut out);
+            wait(compare)
+        }
+        Task::Today { share } => {
+            let share = shares::resolve(store, share)?;
+            let exchange = if share.venue.on_nse() {
+                Exchange::Nse
+            } else {
+                Exchange::Bse
+            };
+            let isin = share.id.isin().context("the share has no ISIN")?;
+            let today = to_india_time(now).date();
+            wait(async {
+                let bar = Upstox::new()?.today(exchange, &isin, today).await?;
+                let share = share.id.clone();
+                let at = Timestamp::now();
+                tell.send(News::Today(Today { share, bar, at }))
+                    .ok()
+                    .context("the dashboard is closed")?;
+                Ok(Outcome::Good)
+            })
         }
         Task::Export { share } => {
             let args = ExportArgs {
@@ -182,15 +266,24 @@ fn work(store: &mut Store, task: &Task, tell: &Sender<News>) -> Result<Outcome> 
             };
             wait(export::run(store, None, args, now, &mut out))
         }
-        Task::Connect(token) => {
-            let upstox = Upstox::new()?.with_token(Some(token.clone()));
-            wait(async {
-                upstox.try_token().await?;
-                Ok(Outcome::Good)
+        Task::Connect(service, key) => {
+            match service {
+                Service::TwelveData => {
+                    let twelvedata = TwelveData::new(key.clone())?;
+                    wait(async {
+                        twelvedata.try_key().await?;
+                        Ok(Outcome::Good)
+                    })?;
+                }
+                Service::Fincrux => {
+                    let fincrux = Fincrux::new(key.clone())?;
+                    wait(try_fincrux(store, &fincrux, now, &mut out))?;
+                }
+            }
+            let file = KeyFile::of_user(*service).context("cannot find your data folder")?;
+            file.write(key).with_context(|| {
+                format!("{} accepts the key, but it cannot be saved", service.name())
             })?;
-            let file = TokenFile::of_user().context("cannot find your data folder")?;
-            let saved = file.write(token);
-            saved.context("Upstox accepts the token, but it cannot be saved")?;
             Ok(Outcome::Good)
         }
         Task::Import { files } => {
@@ -209,6 +302,54 @@ fn work(store: &mut Store, task: &Task, tell: &Sender<News>) -> Result<Outcome> 
                 tell.send(file).ok().context("the dashboard is closed")?;
             }
             Ok(outcome)
+        }
+    }
+}
+
+fn found(store: &Store, names: &[String]) -> Result<Vec<Listing>> {
+    let shares = names.iter().map(|name| shares::resolve(store, name));
+    shares.collect()
+}
+
+/// Tries a key of Fincrux. There are only a few requests a day, so the question
+/// is about a company whose results are needed anyway, once they are used.
+async fn try_fincrux(
+    store: &mut Store,
+    fincrux: &Fincrux,
+    now: Timestamp,
+    out: &mut Lines<'_>,
+) -> Result<Outcome> {
+    let mut wanted = None;
+    for company in store.watchlist()? {
+        let share = shares::listing_of(store, &company)?;
+        let state = results::from_service(store, &share, now)?;
+        if results::USES_FINCRUX && matches!(state, FromService::Due | FromService::UsedUp(_)) {
+            wanted = Some(share);
+            break;
+        }
+    }
+    // What the key before had left says nothing about this one.
+    let before = store.paused_until(SourceKind::Fincrux, now)?;
+    store.end_pause(SourceKind::Fincrux)?;
+    let answer = match wanted {
+        Some(share) => results::ask(store, fincrux, &share, now, out).await?,
+        None => {
+            let shares = store.listings(Market::India)?;
+            let mut on_nse = shares.iter().filter(|share| share.venue.on_nse());
+            let share = on_nse
+                .next()
+                .context("the list of shares in India is not there yet; try again in a minute")?;
+            let answer = fincrux.results(share, Basis::Standalone).await;
+            answer.map(drop)
+        }
+    };
+    match answer {
+        Ok(()) | Err(FincruxError::NoResults | FincruxError::UsedUp { .. }) => Ok(Outcome::Good),
+        Err(error) => {
+            if let Some(until) = before {
+                store.pause(SourceKind::Fincrux, until)?;
+            }
+            Err(error.into())
         }
     }
 }

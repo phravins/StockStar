@@ -40,6 +40,14 @@ impl<'a> Facts<'a> {
     /// The latest number of shares.
     pub fn counted(&self) -> Found<Counted<'a>> {
         match self.market() {
+            Market::India if self.is_collected() => {
+                let from = self.latest(Metric::SharesOutstanding)?;
+                Ok(Counted {
+                    shares: from.into(),
+                    day: from.figure.period.end(),
+                    from,
+                })
+            }
             Market::India => {
                 let day = self.latest(Metric::PaidUpEquity)?.figure.period.end();
                 Ok(Counted {

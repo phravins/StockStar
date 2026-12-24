@@ -1,6 +1,7 @@
 //! The local SQLite store. Screens and commands read from here only, and every
 //! value comes back with the file, date and version it was taken from.
 
+mod collected;
 mod error;
 mod listings;
 mod migrate;
@@ -12,6 +13,7 @@ mod write;
 
 use std::{path::Path, time::Duration};
 
+pub use collected::StoredResults;
 pub use error::StoreError;
 pub use prices::{PriceHistory, PriceUpdate, StoredBar};
 pub use read::{CompanySummary, StoredFiling};

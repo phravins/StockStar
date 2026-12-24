@@ -1,6 +1,6 @@
-//! Prices of shares in the United States. One question gives the prices of ten
-//! shares as fast as those of one, so shares that need the same days are
-//! fetched together.
+//! Prices of shares in the United States from the open source, which needs no
+//! key and is slow. One question gives the prices of ten shares as fast as
+//! those of one, so shares that need the same days are fetched together.
 
 use jiff::civil::Weekday;
 use stockstar_core::{SYMBOL_PAUSE_DAYS, new_owner_since};
@@ -16,6 +16,9 @@ const SECONDS_PER_QUESTION: i32 = 45;
 const QUESTIONS_AT_ONCE: i32 = 5;
 /// Ninety-five weekdays.
 const DAYS_PER_QUESTION: i32 = 133;
+/// Thirteen months: all that the prices of a rating need at least, so they come
+/// before everything else.
+const FIRST_DAYS: i32 = 3 * DAYS_PER_QUESTION;
 
 /// The last weekday that is over in New York. An hour more or less in summer
 /// makes no difference, as the source has the prices some hours after the
@@ -52,6 +55,18 @@ pub(super) async fn run(
         out.flush()?;
     }
     while !waiting.is_empty() {
+        // With a new key the fast source can be there first.
+        let mut open = Vec::new();
+        for job in waiting {
+            let source = store.price_history(&job.share.id)?.and_then(|h| h.source);
+            if job.was_fast || source != Some(SourceKind::TwelveData) {
+                open.push(job);
+            }
+        }
+        waiting = open;
+        if waiting.is_empty() {
+            break;
+        }
         waiting.iter_mut().for_each(cut);
         waiting.sort_by(|a, b| (&a.ranges, &a.share.id).cmp(&(&b.ranges, &b.share.id)));
         let ranges = waiting[0].ranges.clone();
@@ -84,6 +99,10 @@ pub(super) async fn run(
             }
         }
         for mut job in group {
+            let source = store.price_history(&job.share.id)?.and_then(|h| h.source);
+            if !job.was_fast && source == Some(SourceKind::TwelveData) {
+                continue;
+            }
             let of_no_use = gap
                 .as_ref()
                 .filter(|(first, since, _)| !joins(&job, *first, *since));
@@ -104,7 +123,8 @@ pub(super) async fn run(
                 job.start(since);
                 job.wanted_from.get_or_insert(first);
             }
-            let result = judge(&job, pages, splits.get(&job.share.id).copied().flatten());
+            let split = splits.get(&job.share.id).copied().flatten();
+            let result = judge(&job, pages, split, SETTLED_AFTER_DAYS);
             match (result, &gap) {
                 (Ok(step), None) if step.update.wanted_from.is_some() => {
                     waiting.extend(save_step(store, &job.share, &step, totals, out)?);
@@ -128,7 +148,11 @@ impl Job {
 /// history that is replaced has to come as a whole.
 fn cut(job: &mut Job) {
     let (first, last) = job.ranges[0];
-    let start = last.saturating_sub((DAYS_PER_QUESTION * QUESTIONS_AT_ONCE - 1).days());
+    let most = match job.oldest {
+        Some(_) => DAYS_PER_QUESTION * QUESTIONS_AT_ONCE,
+        None => FIRST_DAYS,
+    };
+    let start = last.saturating_sub((most - 1).days());
     let is_replaced = job.ranges == [job.whole] && job.oldest.is_some();
     if first == job.whole.0 && start > first && !is_replaced {
         job.start(start);
@@ -154,7 +178,7 @@ fn save_step(
     )?;
     write_odd_days(step, out)?;
     out.flush()?;
-    plan(store, share, None, step.update.asked_to)
+    plan(store, share, None, step.update.asked_to, false)
 }
 
 /// Whether prices that start on `since`, and not on the `first` day that was
@@ -165,7 +189,7 @@ fn joins(job: &Job, first: Date, since: Date) -> bool {
 }
 
 /// Whether the symbol went to another company after the stored prices.
-fn is_given_away(job: &Job, pages: &[Vec<PriceFetch>]) -> bool {
+pub(super) fn is_given_away(job: &Job, pages: &[Vec<PriceFetch>]) -> bool {
     let since = pages
         .iter()
         .filter_map(|pages| new_owner_since(&known_days(pages)))
@@ -194,10 +218,13 @@ fn seconds_for(jobs: &[Job]) -> i32 {
         .saturating_mul(SECONDS_PER_QUESTION)
 }
 
-fn judge(
+/// Checks the prices of one share. The source has the last days for sure after
+/// so many days.
+pub(super) fn judge(
     job: &Job,
     mut pages: Vec<Vec<PriceFetch>>,
     split: Option<Date>,
+    settled_after_days: i32,
 ) -> Result<Collected, Trouble> {
     let known = Known::from(job, &pages);
     let replace = replaces(job, &job.ranges, &pages)?;
@@ -233,7 +260,7 @@ fn judge(
     }
     // The source can be late, so the last days are asked for again until it
     // must have them.
-    let settled = last.saturating_sub(SETTLED_AFTER_DAYS.days());
+    let settled = last.saturating_sub(settled_after_days.days());
     let asked_to = newest
         .map_or(settled, |newest| newest.max(settled))
         .min(last);

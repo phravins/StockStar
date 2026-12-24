@@ -4,10 +4,12 @@ use jiff::{ToSpan, civil::Date};
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use super::{
-    facts::{Facts, Found, fits},
+    facts::{Facts, Found, Service, fits},
     measure::percent,
 };
-use crate::{IsinOrigin, Market, Metric, Period, PeriodLength, StoredFigure, group_thousands};
+use crate::{
+    IsinOrigin, Market, Metric, Period, PeriodLength, StoredFigure, group_indian, group_thousands,
+};
 
 /// Results are due this long after a quarter, and after a financial year
 /// (SEBI listing rules, regulation 33).
@@ -23,6 +25,8 @@ const WEEKDAY_DAYS: i32 = 7;
 const QUARTERLY_FORM: &str = "10-Q";
 /// An older last price no longer says what the company costs.
 const OLDEST_PRICE_DAYS: i32 = 30;
+/// The market value of a data service is one of these days before it was asked.
+const SERVICE_PRICE_DAYS: i32 = 10;
 /// The filed market value of the public's shares counts when it is not older.
 const OLDEST_FLOAT_DAYS: i32 = 700;
 /// What all shares cost, as a multiple of what the public's shares cost. Insiders
@@ -51,6 +55,8 @@ pub enum CheckKind {
     Shares,
     Splits,
     Freshness,
+    /// Whether the figures are the official ones. Named only when they are not.
+    Source,
 }
 
 impl CheckKind {
@@ -64,6 +70,7 @@ impl CheckKind {
             Self::Shares => "Number of shares",
             Self::Splits => "Splits and bonuses",
             Self::Freshness => "Freshness",
+            Self::Source => "Source",
         }
     }
 }
@@ -99,7 +106,7 @@ pub(super) fn run(facts: &Facts, used: &[&StoredFigure]) -> Vec<Check> {
         (CheckKind::Basis, basis(facts, used)),
         (CheckKind::BalanceSheet, balance_sheet(facts)),
         (CheckKind::Periods, periods(facts)),
-        (CheckKind::Revisions, revisions(used)),
+        (CheckKind::Revisions, revisions(facts, used)),
         (CheckKind::Shares, shares(facts)),
         (CheckKind::Splits, splits(facts)),
         (CheckKind::Freshness, freshness(facts)),
@@ -109,7 +116,15 @@ pub(super) fn run(facts: &Facts, used: &[&StoredFigure]) -> Vec<Check> {
         state,
         detail,
     };
-    results.into_iter().map(check).collect()
+    let source = facts.evidence.service.map(|service| {
+        let detail = format!(
+            "the results are from the data service {}, not from the official filings; compare them \
+             with the report of the company",
+            service.name
+        );
+        (CheckKind::Source, (Flagged, detail))
+    });
+    results.into_iter().chain(source).map(check).collect()
 }
 
 fn listed<T: ToString>(values: impl IntoIterator<Item = T>) -> String {
@@ -132,6 +147,8 @@ fn identity(used: &[&StoredFigure]) -> Outcome {
         "the ISIN of the prices was looked up by the symbol in the filings"
     } else if any(IsinOrigin::Former) {
         "the share has a new ISIN since some of the filings, as after a split"
+    } else if any(IsinOrigin::Service) {
+        "the data service was asked for the symbol of the share on NSE"
     } else if any(IsinOrigin::Registrant) {
         "the SEC lists the symbol of the prices for this company"
     } else {
@@ -193,6 +210,16 @@ fn balance_sheet(facts: &Facts) -> Outcome {
         return (NotChecked, "there is no year to rate".into());
     };
     let day = Period::Instant(year.end());
+    if facts.is_collected() {
+        // Only balance sheets that are equal are read from there.
+        return match facts.figure(Metric::EquityOwners, day) {
+            Ok(_) => (
+                Passed,
+                format!("{}: both sides are equal at the data service", day.title()),
+            ),
+            Err(missing) => (Failed, format!("cannot be checked. {missing}")),
+        };
+    }
     let result = || -> Found<Outcome> {
         let value = |metric| facts.figure(metric, day).map(|f| f.figure.value);
         let assets = value(Metric::TotalAssets)?;
@@ -271,7 +298,10 @@ fn quarters(year: Period) -> Option<[Period; 4]> {
     Some([quarter(0)?, quarter(1)?, quarter(2)?, quarter(3)?])
 }
 
-fn revisions(used: &[&StoredFigure]) -> Outcome {
+fn revisions(facts: &Facts, used: &[&StoredFigure]) -> Outcome {
+    if facts.is_collected() {
+        return (NotChecked, "the data service does not tell".into());
+    }
     let restated = used.iter().filter(|f| f.version > 1);
     let restated = listed(restated.map(|f| format!("{} (version {})", f.file_name, f.version)));
     if restated.is_empty() {
@@ -285,11 +315,58 @@ fn shares(facts: &Facts) -> Outcome {
     let Ok(year) = facts.latest_year() else {
         return (NotChecked, "there is no year to rate".into());
     };
-    let result = || match facts.market() {
-        Market::India => shares_in_india(facts, year),
-        Market::UnitedStates => us_shares(facts),
+    let result = || match (facts.market(), facts.evidence.service) {
+        (Market::India, Some(service)) => shares_of_service(facts, &service),
+        (Market::India, None) => shares_in_india(facts, year),
+        (Market::UnitedStates, _) => us_shares(facts),
     };
     result().unwrap_or_else(|problem| (Failed, problem))
+}
+
+/// What the service says that all shares cost has to fit the stored prices of
+/// those days. Otherwise the results or the count belong to something else.
+fn shares_of_service(facts: &Facts, service: &Service) -> Found<Outcome> {
+    let counted = facts.counted()?;
+    still_counts(facts, counted.day, service.asked_on)?;
+    let value = service.market_value.ok_or_else(|| {
+        let name = service.name;
+        format!("{name} does not say what all shares cost, so the count cannot be checked")
+    })?;
+    let per_share = fits(value.checked_div(counted.shares.value))?;
+    let first = service.asked_on.saturating_sub(SERVICE_PRICE_DAYS.days());
+    let days = || {
+        let bars = facts.bars.iter();
+        bars.filter(|bar| (first..=service.asked_on).contains(&bar.day))
+    };
+    let (Some(low), Some(high)) = (days().map(|b| b.low).min(), days().map(|b| b.high).max())
+    else {
+        return Err(format!(
+            "there are no stored prices from {first} to {}, so the market value of {} cannot be \
+             checked",
+            service.asked_on, service.name
+        ));
+    };
+    let around = Decimal::new(5, 2);
+    let least = fits(low.checked_mul(Decimal::ONE - around))?;
+    let most = fits(high.checked_mul(Decimal::ONE + around))?;
+    if !(least..=most).contains(&per_share) {
+        return Err(format!(
+            "the market value of {} gives a price of {} a share, but the stored prices are from {} \
+             to {}",
+            service.name,
+            short(per_share),
+            short(low),
+            short(high)
+        ));
+    }
+    Ok((
+        Passed,
+        format!(
+            "{} counted on {}, and the market value fits the stored price",
+            group_indian(counted.shares.value, 0),
+            counted.day
+        ),
+    ))
 }
 
 fn shares_in_india(facts: &Facts, year: Period) -> Found<Outcome> {
@@ -326,6 +403,12 @@ fn shares_in_india(facts: &Facts, year: Period) -> Found<Outcome> {
 /// The prices and the count have to be from the same side of a split.
 fn still_counts(facts: &Facts, counted: Date, filed: Date) -> Found<()> {
     if let Some(rescaled) = facts.evidence.rescaled_on.filter(|day| *day > filed) {
+        if facts.is_collected() {
+            return Err(format!(
+                "past prices changed on {rescaled}, as after a bonus, and the results were fetched \
+                 on {filed}, before that"
+            ));
+        }
         return Err(format!(
             "past prices changed on {rescaled}, as after a bonus, and the last results with the number \
              of shares were filed on {filed}"

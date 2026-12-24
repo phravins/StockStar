@@ -19,7 +19,7 @@ opens it, and `q` leaves. The line at the bottom always shows the keys of the cu
 [Sources](#5-sources) ·
 [Import](#6-import) ·
 [Data in the background](#data-in-the-background) ·
-[Connecting Upstox](#connecting-upstox) ·
+[Keys](#keys) ·
 [Window and colours](#window-and-colours)
 
 ## The six screens
@@ -38,11 +38,11 @@ These keys work on every screen:
 | Key | What it does |
 | --- | --- |
 | `1` to `6`, `Tab`, `Shift+Tab` | Go to a screen, the next one or the one before |
-| `↑` `↓` or `k` `j`, `PgUp` `PgDn`, `Home` `End` | Move in a list |
+| `↑` `↓`, `PgUp` `PgDn`, `Home` `End` | Move in a list |
 | `n` `p` | Next or previous company, on the screens 2 to 5 |
 | `Esc` | Back to the watchlist |
 | `l` | Messages: everything that was done in the background |
-| `u` | [Connect Upstox](#connecting-upstox) |
+| `k` | [Keys](#keys) of data services, for faster prices and more results |
 | `q` or `Ctrl+C` | Leave |
 
 ## The mouse
@@ -54,8 +54,8 @@ These keys work on every screen:
 | Click a row | Pick it |
 | Double-click a row | Open the company, add the share you found, or import the file |
 | Click a key in the bottom line | The same as pressing it. Of two arrows, as in `↑↓ move`, the first letter is the first arrow and the rest is the second |
-| Turn the wheel | Move in a list or in the messages, and day by day along the chart |
-| Click or drag on the chart | Show the price of that day |
+| Turn the wheel | Move in a list or in the messages, and zoom in the [chart](#3-charts) |
+| Click, drag, or drag with the right button in the chart | Show a day, move through time, or measure |
 
 The dashboard takes the clicks that the terminal would use itself. To mark text for copying, hold
 `Shift` while you drag; some terminals on a Mac use `Option` or `Fn`. Where a right click used to
@@ -82,7 +82,9 @@ The last column says how good the data is:
 | --- | --- |
 | All checks passed | Nothing to do |
 | STALE: new data due | Results of a newer quarter are out: press `4` to see which |
+| Prices on their way | They are being fetched, and the stars follow |
 | New prices, No prices yet | Press `r` |
+| Not official results | They come from a [data service](data.md#results-from-fincrux) and not from the filings |
 | Results missing | A rating needs results that are not stored: press `4` |
 | No results to rate | The results of this company cannot be rated: `2` says why |
 | 9 of 11 measures | The other two could not be worked out: `2` and `5` say why |
@@ -98,6 +100,13 @@ The stars, the four parts they are made of, and the strong and weak points behin
 [Analysing a company](analysis.md) explains every measure. A measure that had to be left out is
 named with the reason. Without a rating, this screen says why there is none.
 
+When you open a company with stars, a red notice reminds you to double-check before you invest. It
+closes after 10 seconds, or with any key or click. A red line stays below the stars, and is also in
+the PDF and the Excel file.
+
+While the exchanges in India are open, the price of today so far stands below the last closing
+price, with its time. It is new every minute, is not final, and never counts for the stars.
+
 | Key | What it does |
 | --- | --- |
 | `↑` `↓` | Another company |
@@ -109,19 +118,42 @@ named with the reason. Without a rating, this screen says why there is none.
 
 ## 3 Charts
 
-![The charts of one company](images/dashboard-charts.png)
+![The chart of one company](images/dashboard-charts.png)
 
-The closing price with its average of 200 days, how far the price was below its highest value
-until then, and revenue and profit of up to five years.
+The price as candles, with its volume below, and revenue and profit of up to five years. It is drawn
+from the exact prices that are stored.
+
+| Mouse | What it does |
+| --- | --- |
+| Turn the wheel | Zoom in and out. The day below the mouse stays where it is |
+| Drag | Move through time |
+| Click | Show the date, open, high, low, close, change and volume |
+| Drag with the right button | Measure between two days: the change in price and in percent, and the days |
+| Click `1M` to `All`, or a switch | Show that range, or turn something on or off |
 
 | Key | What it does |
 | --- | --- |
-| `y` `t` `m` | One year, three years, or everything |
-| `←` `→`, `PgUp` `PgDn` | Move along the chart, by one day or by 20. The top line shows the day, the price and the average |
-| `End` | Back to the latest day |
+| `[` `]` | A shorter or a longer range. `y` shows one year, `t` three years and `0` everything |
+| `+` `-` | Zoom |
+| `←` `→` | Go from candle to candle with the cross-hair |
+| `PgUp` `PgDn` | Move through time |
+| `Home` `End` | The first candle that is shown, or the latest day |
+| `x` | Start to measure at the cross-hair; then move it with `←` `→` |
+| `c` | Candles or a line |
+| `d` `w` `m` | One candle a day, a week or a month |
+| `a` | The average of 200 days, those of 20, 50 and 200 days, or none |
+| `i` | RSI over 14 days: above 70 the price rose fast, and below 30 it fell fast |
+| `f` | How far the price is below its highest close until then |
+| `g` | Even steps in percent, so that a rise by 10% looks the same at every price |
+| `Esc` | Take away the cross-hair, then back to the watchlist |
 
-After a split or bonus that the source has not worked into the older prices, the charts begin
-on that day and say so.
+- **No day is left out.** When there are more days than columns, one candle stands for a week or a
+  month, and the upper edge says so.
+- **`R`** marks a day on which results were filed, and **`S`** a split or a new scale. After a
+  split or bonus that the source has not worked into the older prices, compare only the days since.
+- **The candle of today** is dim while the market is open, because it is not final.
+- In a small window there is room for either RSI or the fall. The one that you asked for last is
+  shown.
 
 ## 4 Filings
 
@@ -148,28 +180,39 @@ The [tutorial](tutorial.md#5-add-its-results) shows where to download them.
 
 ## Data in the background
 
-When the dashboard opens, it shows the stored data at once and then fetches what is missing. You
-can go on working, and also leave at any time: what has come is stored, and the rest comes the
-next time. Prices from the United States take a few minutes the first time, because their open
-source is slow.
+When the dashboard opens, it shows the stored data at once and then fetches what is missing. It
+looks for new days and results again every hour. You can go on working, and also leave at any time:
+what has come is stored, and the rest comes the next time.
+
+Prices from the United States come within seconds with a [key](#keys). Without one they come from a
+slow open source: the newest 13 months first, which is what the stars need, in about a minute, and
+the older years after that.
 
 `stockstar dashboard --offline` fetches nothing until you ask for it.
 
-## Connecting Upstox
+## Keys
 
-Upstox also has results of companies in India, for people with an account there. StockStar can
-save the free token for them and test it. It does not use the results yet, because their numbers
-still have to be compared with published ones. Until then a company in India needs the
-[files of the exchange](tutorial.md#5-add-its-results).
+StockStar works without any key. Two free ones make it better:
 
-1. Press `u`, and then `Tab` to open the page of Upstox.
-2. Log in, open **Analytics**, choose **Generate Token** and copy the token.
+| Service | What you get | Free limit | Where |
+| --- | --- | --- | --- |
+| [Twelve Data](data.md#prices-from-twelve-data) | Prices in the United States within seconds, checked with a second source | 800 requests a day, 8 a minute | [twelvedata.com/register](https://twelvedata.com/register) |
+| [Fincrux](data.md#results-from-fincrux) | Results of companies on NSE without downloading files. They are not official | 5 requests a day | [fincrux.org](https://fincrux.org), under **API Keys** |
+
+**Fincrux is still switched off in this version.** You can save its key, but its results are not used
+until those of five companies were compared with their published reports.
+
+1. Press `k`, and pick the service with `↑` `↓` or a click. `Tab` opens its page.
+2. Sign up there and copy the key.
 3. Paste it into the field with `Ctrl+V`, or `Cmd+V` on a Mac, and press Enter. It shows as dots.
 
-StockStar asks Upstox at once whether the token is accepted, and saves it only then. It is kept in
-a file of its own in your user folder, which other programs that you run could read. It is never
-in the database, in exported files or in messages, and goes to Upstox only. The environment
-variable `STOCKSTAR_UPSTOX_TOKEN` counts more than the file.
+StockStar asks the service at once whether it accepts the key, and saves it only then. `Delete`
+removes a saved key. Each one is kept in a file of its own in your user folder, which other programs
+that you run could read. It is never in the database, in exported files or in messages, and goes to
+its own service only.
+
+For scripts, the environment variables `STOCKSTAR_TWELVEDATA_KEY` and `STOCKSTAR_FINCRUX_KEY` count
+more than the files.
 
 ## Window and colours
 

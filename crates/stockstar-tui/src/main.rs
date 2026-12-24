@@ -60,14 +60,15 @@ enum Command {
         #[arg(required = true)]
         text: Vec<String>,
     },
-    /// Fetch the daily prices that are missing, and results from the SEC
+    /// Fetch the daily prices and the results that are missing
     Fetch {
         /// Symbols, ISINs or BSE numbers, or US:SYMBOL [default: every stored company]
         companies: Vec<String>,
         /// Fetch every share on NSE and BSE, which takes over two hours the first time
         #[arg(long, conflicts_with = "companies")]
         all: bool,
-        /// Go back to this date [default: 10 years on the first fetch, 5 in the United States]
+        /// Go back to this date [default: 10 years on the first fetch, 5 in the United States
+        /// without a key]
         #[arg(long, value_name = "YYYY-MM-DD", value_parser = date)]
         from: Option<Date>,
     },

@@ -7,7 +7,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Cell, Paragraph, Row, Table, TableState, Wrap},
 };
-use stockstar_core::{SourceKind, rating::CheckState};
+use stockstar_core::{DateOrigin, Market, SourceKind, rating::CheckState};
 
 use super::{
     company::Company,
@@ -112,26 +112,33 @@ fn draw_prices(frame: &mut Frame, area: Rect, company: &Company) {
         history.asked_from.strftime("%d %b %Y"),
         history.asked_to.strftime("%d %b %Y")
     );
-    let second = match history.source {
+    let second = match company.market() {
+        Market::India => "BSE",
+        Market::UnitedStates => "DoltHub",
+    };
+    let compared = match history.source {
         Some(SourceKind::DoltHub) => "Not compared with a second source".to_owned(),
+        Some(SourceKind::TwelveData) if history.compared_days == 0 => {
+            "Not compared with DoltHub yet".to_owned()
+        }
         Some(SourceKind::UpstoxBse) => "BSE is the only exchange with this share".to_owned(),
         _ => {
             let compared = company
                 .market()
                 .digits()
                 .group(history.compared_days.into(), 0);
-            format!("{compared} days compared with the price on BSE")
+            format!("{compared} days compared with the price on {second}")
         }
     };
     let trouble = format!(
-        "; {} held back, {} far from BSE, {} without trading",
+        "; {} held back, {} far from {second}, {} without trading",
         history.held.len(),
         history.disputed.len(),
         history.missing_days
     );
     let lines = vec![
         Line::from(first),
-        Line::styled(second + &trouble, theme::quiet()),
+        Line::styled(compared + &trouble, theme::quiet()),
     ];
     let lines: Vec<Line> = lines
         .into_iter()
@@ -151,6 +158,10 @@ fn draw_figures(
     if let Some(basis) = company.basis {
         title.push_span(Span::styled(format!("  {basis}"), theme::quiet()));
     }
+    if let Some(service) = &company.service {
+        let from = format!("  from {}, not the official filings", service.source);
+        title.push_span(Span::styled(from, theme::gold()));
+    }
     let block = panel(title);
     let rows_area = below_header(block.inner(area), 1);
     if company.figures.is_empty() {
@@ -168,7 +179,10 @@ fn draw_figures(
         ];
         if is_wide {
             let filed = stored.filed.date.strftime("%d %b %Y");
-            cells.push(format!("  {filed}, v{}", stored.version).into());
+            cells.push(match stored.filed.origin {
+                DateOrigin::Fetched => format!("  {filed}").into(),
+                _ => format!("  {filed}, v{}", stored.version).into(),
+            });
             cells.push(Span::styled(stored.file_name.as_str(), theme::quiet()).into());
         }
         Row::new(cells)
@@ -180,7 +194,11 @@ fn draw_figures(
         Constraint::Min(18),
     ];
     if is_wide {
-        names.extend(["  Filed".into(), "File".into()]);
+        let known = match company.service {
+            Some(_) => "  Fetched",
+            None => "  Filed",
+        };
+        names.extend([known.into(), "File".into()]);
         widths.extend([Constraint::Length(18), Constraint::Fill(1)]);
     }
     let list = Table::new(rows, widths)
@@ -202,8 +220,13 @@ fn draw_detail(frame: &mut Frame, area: Rect, company: &Company, row: Option<usi
     };
     let lines = vec![
         Line::from(format!(
-            "{} filed {}, version {}, as {}",
-            stored.file_name, stored.filed.date, stored.version, stored.figure.tag
+            "{} {}, as {}",
+            stored.file_name,
+            match stored.filed.origin {
+                DateOrigin::Fetched => format!("fetched {}", stored.filed.date),
+                _ => format!("filed {}, version {}", stored.filed.date, stored.version),
+            },
+            stored.figure.tag
         )),
         Line::styled(
             format!(

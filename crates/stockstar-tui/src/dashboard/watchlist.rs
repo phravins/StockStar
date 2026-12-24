@@ -1,7 +1,10 @@
 //! The first screen: the companies that the user follows, and the search for
 //! more of them.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use jiff::{Timestamp, civil::Date};
@@ -25,10 +28,14 @@ use super::{
     theme::{self, Tone, heading, panel},
 };
 use crate::{
-    commands::rate::{measures, rate},
+    commands::{
+        rate::{is_from_service, measures, rate},
+        results,
+        shares::listing_of,
+    },
     format::{price, sign},
     logo,
-    sync::is_stale,
+    sync::{self, is_stale},
 };
 
 /// How long to work on ratings before the keys get their turn.
@@ -41,6 +48,8 @@ pub struct Watchlist {
     /// Whether the keys go into the search field.
     pub typing: bool,
     pub query: String,
+    /// The shares whose prices are being fetched.
+    pub coming: HashSet<String>,
     /// The places in `entries` that match the search.
     shown: Vec<usize>,
     /// Shares that match and are not on the watchlist.
@@ -63,8 +72,20 @@ struct Entry {
 struct Facts {
     stars: Option<u8>,
     close: Option<(String, Date)>,
+    /// The last day of the latest results.
+    results_to: Option<Date>,
     tone: Tone,
     note: String,
+}
+
+/// The companies on the list for which something new can be fetched.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Behind {
+    /// Those that lack the prices of days that are over.
+    pub prices: Vec<ShareId>,
+    pub results: Vec<ShareId>,
+    /// Those whose prices wait for a second opinion.
+    pub comparisons: Vec<ShareId>,
 }
 
 pub enum Picked<'a> {
@@ -79,6 +100,7 @@ impl Watchlist {
             entries: Vec::new(),
             typing: false,
             query: String::new(),
+            coming: HashSet::new(),
             shown: Vec::new(),
             others: Vec::new(),
             row: 0,
@@ -182,18 +204,21 @@ impl Watchlist {
         shares.cloned().collect()
     }
 
-    /// The companies that lack the prices of days that are over, and those with
-    /// results from an earlier version, which had no number of shares.
-    pub fn behind(&self, store: &Store, now: Timestamp) -> Result<Vec<ShareId>> {
-        let mut behind = Vec::new();
+    /// What can be fetched now. Results in India need a key.
+    pub fn behind(&self, store: &Store, has_key: bool, now: Timestamp) -> Result<Behind> {
+        let mut behind = Behind::default();
         for entry in &self.entries {
             let share = &entry.company.share;
             let history = store.price_history(share)?;
-            let is_old = share.market() == Market::UnitedStates
-                && entry.company.filings > 0
-                && entry.company.yearly_form.is_none();
-            if is_old || history.is_none_or(|history| is_stale(share.market(), &history, now)) {
-                behind.push(share.clone());
+            if history.is_none_or(|history| sync::is_behind(share.market(), &history, now)) {
+                behind.prices.push(share.clone());
+            }
+            let listing = listing_of(store, &entry.company)?;
+            if results::is_due(store, &listing, has_key, now)? {
+                behind.results.push(share.clone());
+            }
+            if sync::is_comparison_due(store, share)? {
+                behind.comparisons.push(share.clone());
             }
         }
         Ok(behind)
@@ -329,17 +354,22 @@ impl Watchlist {
                 cells.push(day.map_or_else(none, theme::right));
             }
             if has_results {
-                let to = company.last_period_end;
+                let to = facts.results_to;
                 let to = to.map(|day| day.strftime("%b %Y").to_string());
                 cells.push(to.map_or_else(none, theme::right));
             }
-            let text = match facts.tone {
+            let is_coming = facts.close.is_none() && self.coming.contains(company.share.as_str());
+            let (tone, note) = match is_coming {
+                true => (Tone::Middling, "Prices on their way"),
+                false => (facts.tone, facts.note.as_str()),
+            };
+            let text = match tone {
                 Tone::Good => theme::quiet(),
                 tone => tone.style(),
             };
             cells.push(Cell::from(Line::from(vec![
-                Span::styled(" ● ", facts.tone.style()),
-                Span::styled(facts.note.as_str(), text),
+                Span::styled(" ● ", tone.style()),
+                Span::styled(note, text),
             ])));
             Row::new(cells).bottom_margin(gap)
         });
@@ -414,6 +444,10 @@ fn draw_welcome(frame: &mut Frame, area: Rect) {
         Line::from("Your watchlist is empty.").bold(),
         Line::default(),
         key("a  ", "add a company: type its name, then press Enter"),
+        key(
+            "k  ",
+            "free keys: faster prices, and results of companies in India",
+        ),
         key("6  ", "import results that you downloaded from NSE or BSE"),
         key("q  ", "leave"),
         Line::default(),
@@ -452,6 +486,12 @@ fn facts(store: &Store, company: &CompanySummary, now: Timestamp) -> Result<Fact
         }
         Market::UnitedStates => 0,
     };
+    let mut results_to = company.last_period_end;
+    if assessment.as_ref().is_some_and(is_from_service) {
+        let found = store.collected(&company.share)?;
+        let figures = found.iter().flat_map(|found| &found.figures);
+        results_to = figures.map(|stored| stored.figure.period.end()).max();
+    }
     let (tone, note) = match (&assessment, &close) {
         (_, None) => (Tone::Neutral, "No prices yet".to_owned()),
         (None, _) if market == Market::UnitedStates => {
@@ -467,6 +507,7 @@ fn facts(store: &Store, company: &CompanySummary, now: Timestamp) -> Result<Fact
     Ok(Facts {
         stars,
         close,
+        results_to,
         tone,
         note,
     })
@@ -511,6 +552,9 @@ fn condition(
     }
     if capped {
         return (Tone::Middling, "Loss: capped at 2 stars".to_owned());
+    }
+    if is_from_service(assessment) {
+        return (Tone::Middling, "Not official results".to_owned());
     }
     match held {
         0 => {}

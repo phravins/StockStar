@@ -87,6 +87,25 @@ pub fn blue() -> Style {
     Style::new().fg(colour(0x64_aafa, 75))
 }
 
+/// Two more colours for lines in charts.
+pub fn violet() -> Style {
+    Style::new().fg(colour(0xbc_8cff, 141))
+}
+
+pub fn teal() -> Style {
+    Style::new().fg(colour(0x39_c5cf, 44))
+}
+
+/// A darker shade, for what stands behind something else.
+pub fn faint(tone: Tone) -> Style {
+    let (exact, closest) = match tone {
+        Tone::Good => (0x2f_6b44, 65),
+        Tone::Bad => (0x8a_4541, 95),
+        Tone::Middling | Tone::Neutral => (0x56_606c, 241),
+    };
+    Style::new().fg(colour(exact, closest))
+}
+
 pub fn badge() -> Style {
     let style = Style::new()
         .fg(colour(BACK.0, BACK.1))

@@ -7,25 +7,29 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Cell, Paragraph, Row, Table, TableState, Wrap},
 };
-use stockstar_core::Market;
+use stockstar_core::{HeldFact, Market};
 use stockstar_store::StoredFiling;
 
 use super::{
+    Beyond,
     company::Company,
     mouse::{Spots, below_header},
     theme::{self, Tone, heading, panel, right},
+    words::on_service,
 };
 
 pub fn draw(
     frame: &mut Frame,
     area: Rect,
     company: &Company,
+    beyond: &Beyond,
     table: &mut TableState,
     spots: &mut Spots,
 ) {
+    let service = on_service(company, beyond);
     let needed = match company.quarters.len() {
         0 => 0,
-        count => u16::try_from(count).unwrap_or(0) + 3,
+        count => u16::try_from(count).unwrap_or(0) + 3 + u16::from(service.is_some()),
     };
     // The list goes first when the window is small.
     let detail = match area.height.saturating_sub(needed) {
@@ -40,14 +44,14 @@ pub fn draw(
     ])
     .areas(area);
     if needed > 0 {
-        draw_needed(frame, needs, company);
+        draw_needed(frame, needs, company, service);
     }
     draw_list(frame, list, company, table, spots);
     let picked = table.selected().and_then(|row| company.filings.get(row));
     draw_detail(frame, detail, company, picked);
 }
 
-fn draw_needed(frame: &mut Frame, area: Rect, company: &Company) {
+fn draw_needed(frame: &mut Frame, area: Rect, company: &Company, service: Option<(Tone, String)>) {
     let mut lines = Vec::new();
     for (end, stored) in &company.quarters {
         let quarter = end.strftime("Quarter to %d %B %Y").to_string();
@@ -71,6 +75,10 @@ fn draw_needed(frame: &mut Frame, area: Rect, company: &Company) {
         let text = "o opens the page of the exchange with the files; 6 imports them";
         Line::styled(text, theme::gold())
     });
+    if let Some((tone, text)) = service {
+        let line = Line::styled(text, tone.style());
+        lines.push(theme::fit(line, area.width.saturating_sub(4)));
+    }
     let title = heading(format!(
         "Results that a rating of {} needs",
         company.listing.symbol
@@ -92,7 +100,10 @@ fn draw_list(
             Market::India => "None yet",
             Market::UnitedStates => "None yet; r fetches them from the SEC",
         };
-        let text = Paragraph::new(Line::styled(text, theme::quiet()));
+        let mut lines = vec![Line::styled(text, theme::quiet())];
+        let held = company.service.iter().flat_map(|service| &service.held);
+        lines.extend(held.map(held_line));
+        let text = Paragraph::new(lines).wrap(Wrap { trim: true });
         frame.render_widget(text.block(block), area);
         return;
     }
@@ -182,12 +193,14 @@ fn draw_detail(frame: &mut Frame, area: Rect, company: &Company, filing: Option<
             filing.sha256
         )),
     ];
-    for held in &filing.held {
-        lines.push(Line::from(vec![
-            Span::styled("Held back: ", theme::gold()),
-            format!("{}: {}", held.metric.label(), held.reason).into(),
-        ]));
-    }
+    lines.extend(filing.held.iter().map(held_line));
     let text = Paragraph::new(lines).wrap(Wrap { trim: true });
     frame.render_widget(text.block(block), area);
+}
+
+fn held_line(held: &HeldFact) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("Held back: ", theme::gold()),
+        format!("{}: {}", held.metric.label(), held.reason).into(),
+    ])
 }

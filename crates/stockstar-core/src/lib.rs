@@ -24,8 +24,9 @@ pub use date::{from_india_time, parse_date, to_india_time};
 pub use depositary::Represents;
 pub use exchange::{DollarRate, EuroRate, RateFetch};
 pub use filing::{
-    AccountingStandard, Basis, Currency, DateOrigin, EntityKind, Figure, FilingDate, FilingRecord,
-    HeldFact, IsinOrigin, NewerFiling, SourceKind, SourceRecord, StoredFigure, UnknownCode,
+    AccountingStandard, Basis, CollectedResults, Currency, DateOrigin, EntityKind, Figure,
+    FilingDate, FilingRecord, HeldFact, IsinOrigin, NewerFiling, SourceKind, SourceRecord,
+    StoredFigure, UnknownCode,
 };
 pub use isin::{Isin, IsinError};
 pub use listing::{Listing, Venue};

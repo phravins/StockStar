@@ -247,7 +247,7 @@ where
 }
 
 /// Reads a start column and the end column after it.
-fn period(row: &Row, start: usize) -> rusqlite::Result<Period> {
+pub(crate) fn period(row: &Row, start: usize) -> rusqlite::Result<Period> {
     let end: Date = parsed(row, start + 1)?;
     match parsed_or_null(row, start)? {
         None => Ok(Period::Instant(end)),

@@ -88,6 +88,11 @@ fn summary(
     sheet.write_with_format(0, 0, &report.name, &bold.clone().set_font_size(16))?;
     sheet.write_with_format(1, 0, report.listed(), &label)?;
     let mut line = 3;
+    if let Some(notice) = report.notice() {
+        let red = bold.clone().set_font_color(Color::RGB(0xC0_28_1E));
+        sheet.write_with_format(2, 0, notice, &red)?;
+        line += 1;
+    }
     if let Some(assessment) = &report.assessment {
         sheet.write_with_format(line, 0, "Rating", &label)?;
         let value = bold.clone().set_align(FormatAlign::Right);

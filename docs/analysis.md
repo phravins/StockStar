@@ -6,7 +6,8 @@ the stars are worked out. If you have not used StockStar before, start with the
 
 > A rating sums up past numbers with fixed rules. It does not know the news, the management or
 > the plans of a company. The rules are starting choices that have not been tested on past
-> data yet. It is not investment advice.
+> data yet. It is not investment advice. **Double-check the figures with the company's report before
+> you invest.**
 
 ## A look at one company in five steps
 
@@ -119,6 +120,7 @@ should look, and a check that stops means no rating.
 | Revisions | Names restated filings; the latest version is used |
 | Number of shares | Stops when it does not fit the filed earnings per share, when the shares were split or prices rescaled after the last results, or when the price does not fit the filed value of the public's shares |
 | Splits and bonuses | Stops on a price jump that trading cannot explain within the two years compared; leaves out prices before an older one |
+| Source | Flags results that come from a data service and not from the official filings, and names what was held back |
 | Freshness | Flags results that are due and days not fetched as STALE; stops when a full year is overdue or the last price is over 30 days old |
 
 Passing them shows that the data is consistent and can be traced, not that the company's
@@ -168,8 +170,8 @@ When you read the numbers of the others:
 - Banks are judged without their bad loans, which are not in the open data in one form.
 - P/B leaves out the equity of preferred shareholders when it is filed, but return on equity
   counts it. For banks this makes a small difference.
-- Prices have no second source here. They are only compared with the value of the public's shares
-  that companies file once a year. A price jump is flagged and does not stop the rating, because
+- Prices are compared with the value of the public's shares that companies file once a year, and with
+  a [key](dashboard.md#keys) also with a second source. A price jump is flagged and does not stop the rating, because
   prices there have no daily limits.
 
 ## Working in Excel

@@ -28,7 +28,8 @@ pub struct PriceHistory {
     /// When past prices were last found to be on a new scale, as after a bonus.
     pub rescaled_on: Option<Date>,
     pub held: Vec<HeldBar>,
-    /// How many of the days had a price on BSE to compare with.
+    /// How many of the days had a price of a second source to compare with: BSE
+    /// in India, and DoltHub in the United States.
     pub compared_days: u32,
     pub disputed: Vec<Disputed>,
     /// Days between the first and the last price on which the market was open
@@ -50,7 +51,8 @@ pub struct PriceUpdate {
     pub replace: bool,
     /// The day on which the prices were found to be on a new scale, if they were.
     pub rescaled_on: Option<Date>,
-    /// The closes on BSE, for the days on which they can be compared.
+    /// The closes of the second source, for the days on which they can be
+    /// compared: those on BSE in India.
     pub other_closes: BTreeMap<Date, Decimal>,
     pub disputed: Vec<Disputed>,
 }
@@ -58,7 +60,7 @@ pub struct PriceUpdate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredBar {
     pub bar: DailyBar,
-    /// The close on BSE, if the share also traded there.
+    /// The close of the second source, if it has one for this day.
     pub other_close: Option<Decimal>,
     pub source: SourceKind,
     pub fetched_at: Timestamp,
@@ -164,7 +166,7 @@ impl Store {
         Ok(bars)
     }
 
-    /// The closes on BSE of a share whose prices are those of NSE.
+    /// The closes of the second source.
     pub fn other_closes(&self, share: &ShareId) -> Result<BTreeMap<Date, Decimal>, StoreError> {
         let mut statement = self.db.prepare_cached(
             "SELECT day, other_close FROM price_bar
@@ -184,6 +186,41 @@ impl Store {
         )?;
         let rows = statement.query_map([share.as_str(), &first.to_string()], bar)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Stores what a second source says about the stored days from the first to
+    /// the last one, in place of what it said before.
+    pub fn save_comparison(
+        &mut self,
+        share: &ShareId,
+        (first, last): (Date, Date),
+        closes: &BTreeMap<Date, Decimal>,
+        disputed: &[Disputed],
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let range = [share.as_str(), &first.to_string(), &last.to_string()];
+        tx.execute(
+            "DELETE FROM disputed_day WHERE share = ?1 AND day BETWEEN ?2 AND ?3",
+            range,
+        )?;
+        for (day, close) in closes {
+            tx.prepare_cached(
+                "UPDATE price_bar SET other_close = ?3 WHERE share = ?1 AND day = ?2",
+            )?
+            .execute([share.as_str(), &day.to_string(), &close.to_string()])?;
+        }
+        insert_disputed(&tx, share, disputed)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The last day that was compared with a second source.
+    pub fn compared_to(&self, share: &ShareId) -> Result<Option<Date>, StoreError> {
+        let sql = "SELECT MAX(day) FROM price_bar WHERE share = ?1 AND other_close IS NOT NULL";
+        let mut statement = self.db.prepare_cached(sql)?;
+        Ok(statement.query_row([share.as_str()], |row| parsed_or_null(row, 0))?)
     }
 
     pub fn save_prices(&mut self, share: &ShareId, update: &PriceUpdate) -> Result<(), StoreError> {
@@ -227,21 +264,30 @@ impl Store {
         for fetch in &update.fetches {
             insert_fetch(&tx, share, fetch, &update.other_closes)?;
         }
-        for day in &update.disputed {
-            tx.execute(
-                "INSERT INTO disputed_day (share, day, close, other_close) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (share, day) DO NOTHING",
-                params![
-                    share.as_str(),
-                    day.day.to_string(),
-                    day.close.to_string(),
-                    day.other_close.to_string()
-                ],
-            )?;
-        }
+        insert_disputed(&tx, share, &update.disputed)?;
         tx.commit()?;
         Ok(())
     }
+}
+
+fn insert_disputed(
+    tx: &Transaction,
+    share: &ShareId,
+    disputed: &[Disputed],
+) -> Result<(), StoreError> {
+    for day in disputed {
+        tx.execute(
+            "INSERT INTO disputed_day (share, day, close, other_close) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (share, day) DO NOTHING",
+            params![
+                share.as_str(),
+                day.day.to_string(),
+                day.close.to_string(),
+                day.other_close.to_string()
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn insert_fetch(
@@ -264,8 +310,13 @@ fn insert_fetch(
         ],
     )?;
     let fetch_id = tx.last_insert_rowid();
-    // What was wrong with these days is judged again.
-    for table in ["held_bar", "disputed_day"] {
+    // What was wrong with these days is judged again. A second source for the
+    // United States is asked on its own, later.
+    let tables = match share.market() {
+        Market::India => &["held_bar", "disputed_day"][..],
+        Market::UnitedStates => &["held_bar"],
+    };
+    for table in tables {
         tx.execute(
             &format!("DELETE FROM {table} WHERE share = ?1 AND day BETWEEN ?2 AND ?3"),
             params![

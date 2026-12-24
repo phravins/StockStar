@@ -11,7 +11,9 @@ use std::{
 
 use flate2::{Compression, write::GzEncoder};
 use stockstar_core::{Basis, Metric};
-use stockstar_sources::{ecb::Ecb, sec::Sec};
+use stockstar_sources::{ecb::Ecb, fincrux::Fincrux, key::Key, sec::Sec};
+
+mod services;
 
 use super::*;
 use crate::{
@@ -31,6 +33,8 @@ const UNKNOWN: &str = r#"{"errors":[{"errorCode":"UDAPI100011","message":"Invali
 
 /// The closing prices that the stand-in for Upstox knows for the company.
 type Closes = Arc<Mutex<BTreeMap<Date, String>>>;
+/// What the services answer that need a key.
+type Services = Arc<Mutex<Option<Box<dyn FnMut(&str) -> (u16, String) + Send>>>>;
 
 /// A store with one company, and a stand-in for all sources.
 struct Desk {
@@ -50,6 +54,9 @@ struct Desk {
     sec: Arc<Mutex<String>>,
     /// The HTTP status of the answers.
     status: Arc<AtomicU16>,
+    services: Services,
+    /// Whether the user has keys for them.
+    has_keys: bool,
 }
 
 fn day(raw: &str) -> Date {
@@ -153,7 +160,14 @@ impl Desk {
         let busy = Arc::clone(&busy_before);
         let sec = Arc::new(Mutex::new(SEC_RESULTS.to_owned()));
         let results = Arc::clone(&sec);
+        let services = Services::default();
+        let with_key = Arc::clone(&services);
         let server = FakeServer::start(move |path| {
+            if path.starts_with("/time_series") || path.starts_with("/api/financials/") {
+                let mut answer = with_key.lock().unwrap();
+                let (status, text) = answer.as_mut().unwrap()(path);
+                return (status, text.into());
+            }
             let status = code.load(Ordering::SeqCst);
             if status != 200 {
                 return (status, Vec::new());
@@ -207,6 +221,8 @@ impl Desk {
             closed,
             sec,
             status,
+            services,
+            has_keys: false,
         };
         desk.import("INDAS_1_25042025183000_WEB.xml", COMPANY, None);
         desk.trade(prices);
@@ -237,8 +253,13 @@ impl Desk {
 
     fn sources(&self) -> Sources {
         let address = &self.server.address;
+        let key = |text| self.has_keys.then(|| Key::new(text).unwrap());
+        let minute = Duration::from_millis(20);
         Sources {
             upstox: Upstox::for_tests(address, Duration::from_millis(1)).unwrap(),
+            twelvedata: key("made-up-fast")
+                .map(|key| TwelveData::for_tests(address, key, minute).unwrap()),
+            fincrux: key("made-up-slow").map(|key| Fincrux::for_tests(address, key).unwrap()),
             dolthub: DoltHub::for_tests(address).unwrap(),
             sec: Sec::for_tests(address).unwrap(),
             ecb: Ecb::for_tests(address).unwrap(),
@@ -954,8 +975,9 @@ async fn a_long_history_in_the_united_states_comes_in_steps() {
     assert_eq!(
         steps,
         [
-            "EXMPL: the prices from 2023-08-10 on are stored, older ones follow",
-            "EXMPL: the prices from 2021-11-14 on are stored, older ones follow"
+            "EXMPL: the prices from 2024-05-02 on are stored, older ones follow",
+            "EXMPL: the prices from 2022-08-07 on are stored, older ones follow",
+            "EXMPL: the prices from 2020-11-12 on are stored, older ones follow"
         ]
     );
     let history = desk.store.price_history(&share.parse().unwrap());

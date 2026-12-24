@@ -18,8 +18,9 @@ use jiff::civil::Date;
 pub use pdf::pdf;
 use rust_decimal::Decimal;
 use stockstar_core::{
-    Basis, Currency, DailyBar, Digits, Disputed, HeldBar, Market, NewerFiling, ShareId,
-    StoredFigure, rating::Assessment,
+    Basis, Currency, DailyBar, Digits, Disputed, HeldBar, Market, NewerFiling, ShareId, SourceKind,
+    StoredFigure,
+    rating::{Assessment, Verdict},
 };
 use thiserror::Error;
 pub use workbook::workbook;
@@ -37,12 +38,15 @@ pub struct Report {
     /// The basis of all figures, if there are any.
     pub basis: Option<Basis>,
     pub figures: Vec<StoredFigure>,
+    /// The data service that the figures are from, if they are not from filings.
+    pub service: Option<&'static str>,
     /// Results that are filed but not among the figures.
     pub newer: Option<NewerFiling>,
     /// Oldest first.
     pub prices: Vec<DailyBar>,
-    /// The closes on BSE of a share whose prices are those of NSE.
-    pub bse_closes: BTreeMap<Date, Decimal>,
+    /// The closes of the second source: those on BSE for a share whose prices are
+    /// those of NSE, and those on DoltHub in the United States.
+    pub other_closes: BTreeMap<Date, Decimal>,
     pub quality: PriceQuality,
     pub assessment: Option<Assessment>,
 }
@@ -73,18 +77,40 @@ impl Report {
         self.assessment.is_some() && self.figures.iter().any(foreign)
     }
 
-    fn sources(&self) -> &'static str {
+    /// The two places that closes are compared between.
+    fn places(&self) -> [&'static str; 2] {
         match self.market() {
-            Market::India => {
-                "Prices of NSE and BSE: Upstox, for private use only. Results: the company's filings."
-            }
-            Market::UnitedStates if self.is_converted() => {
-                "Prices: post-no-preference/stocks on DoltHub, CC BY-SA 4.0. Results: filings with the SEC. Exchange rate: ECB."
-            }
-            Market::UnitedStates => {
-                "Prices: post-no-preference/stocks on DoltHub, CC BY-SA 4.0. Results: filings with the SEC."
-            }
+            Market::India => ["NSE", "BSE"],
+            Market::UnitedStates => ["Twelve Data", "DoltHub"],
         }
+    }
+
+    /// What to say in red, next to stars.
+    fn notice(&self) -> Option<&'static str> {
+        let assessment = self.assessment.as_ref()?;
+        matches!(assessment.verdict, Verdict::Rated { .. }).then_some(DOUBLE_CHECK)
+    }
+
+    fn sources(&self) -> String {
+        let prices = match (self.market(), self.quality.source) {
+            (Market::India, _) => "Prices of NSE and BSE: Upstox, for private use only.",
+            (_, Some(SourceKind::TwelveData)) => {
+                "Prices: Twelve Data, private use only (compared: post-no-preference/stocks, DoltHub, CC BY-SA 4.0)."
+            }
+            _ => "Prices: post-no-preference/stocks on DoltHub, CC BY-SA 4.0.",
+        };
+        let results = match (self.service, self.market()) {
+            (Some(name), _) => {
+                format!("Results: {name}, a data service, not the official filings.")
+            }
+            (None, Market::India) => "Results: the company's filings.".to_owned(),
+            (None, Market::UnitedStates) => "Results: filings with the SEC.".to_owned(),
+        };
+        let rate = match self.is_converted() {
+            true => " Exchange rate: ECB.",
+            false => "",
+        };
+        format!("{prices} {results}{rate}")
     }
 }
 
@@ -105,6 +131,8 @@ pub struct PriceQuality {
     pub missing_days: u32,
     pub held: Vec<HeldBar>,
     pub disputed: Vec<Disputed>,
+    /// Where the last price came from.
+    pub source: Option<SourceKind>,
 }
 
 #[derive(Debug, Error)]
@@ -118,3 +146,5 @@ pub enum ExportError {
 }
 
 const NOT_ADVICE: &str = "Stars come from fixed rules and are not investment advice.";
+const DOUBLE_CHECK: &str = "Double-check before you invest. Stars come from fixed rules and can be \
+     wrong. Compare the figures with the company's report.";

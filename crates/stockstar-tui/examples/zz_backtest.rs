@@ -16,8 +16,10 @@
 //! worth.
 //!
 //! - `zz_backtest fetch 120` gets the data of so many companies into
-//!   `target/backtest`, which is not part of the repository. The prices take
-//!   more than an hour. It can be stopped and started again.
+//!   `target/backtest`, which is not part of the repository. With the key for
+//!   Twelve Data that the dashboard saved, the prices take a quarter of an hour
+//!   and one request for each company. Without it they take more than an hour. It
+//!   can be stopped and started again.
 //! - `zz_backtest reasons` says how many companies get stars today, and why the
 //!   others do not, from their results alone.
 //! - `zz_backtest` alone prints what became of the stars.
@@ -37,13 +39,15 @@ use jiff::{Timestamp, ToSpan, civil::Date};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use stockstar_core::{
     Basis, Currency, DailyBar, EntityKind, HeldBar, Listing, Market, Metric, Period, PeriodLength,
-    ShareId, StoredFigure, new_owner_since, out_of_place,
+    ShareId, SourceKind, StoredFigure, new_owner_since, out_of_place,
     rating::{Assessment, Evidence, Factor, Measure, Score, UsShare, Verdict, YEARS, assess},
 };
 use stockstar_sources::{
-    dolthub::{DoltHub, MOST_SYMBOLS},
+    dolthub::{DoltHub, MOST_SYMBOLS, Split as CountedSplit},
     ecb::Ecb,
+    key::{Key, Service},
     sec::{Filed, Sec},
+    twelvedata::TwelveData,
     upstox::Upstox,
 };
 use stockstar_store::{CompanySummary, PriceUpdate, Store};
@@ -107,7 +111,7 @@ async fn fetch(store: &mut Store, folder: &Path, count: usize) -> Result<()> {
         store.save_rates(&Ecb::new()?.rates().await?)?;
     }
     let sec = Sec::new()?;
-    let mut chosen: Vec<ShareId> = Vec::new();
+    let mut chosen: Vec<Listing> = Vec::new();
     let looked_at = folder.join("looked-at.txt");
     let known = fs::read_to_string(&looked_at).unwrap_or_default();
     let known: BTreeSet<&str> = known.lines().collect();
@@ -129,14 +133,95 @@ async fn fetch(store: &mut Store, folder: &Path, count: usize) -> Result<()> {
             writeln!(log, "{}", share.id)?;
         }
         if chosen.len() < count && was_large(store, &share.id)? {
-            chosen.push(share.id);
+            chosen.push(share);
         }
     }
     println!("{} companies are chosen", chosen.len());
 
     let dolthub = DoltHub::new()?;
-    for group in chosen.chunks(MOST_SYMBOLS) {
+    if let Some(key) = Key::of_user(Service::TwelveData) {
+        let twelvedata = TwelveData::new(key)?;
+        let fast = fetch_fast(store, &twelvedata, &chosen);
+        let (prices, splits) = tokio::join!(fast, fetch_splits(folder, &dolthub, &chosen));
+        return prices.and(splits);
+    }
+    let ids: Vec<ShareId> = chosen.into_iter().map(|share| share.id).collect();
+    for group in ids.chunks(MOST_SYMBOLS) {
         fetch_prices(store, folder, &dolthub, group).await?;
+    }
+    Ok(())
+}
+
+/// Gets all prices of each company with one request to Twelve Data.
+async fn fetch_fast(store: &mut Store, twelvedata: &TwelveData, chosen: &[Listing]) -> Result<()> {
+    let last = Date::constant(LAST_YEAR + 1, 12, 20);
+    for (place, share) in chosen.iter().enumerate() {
+        let history = store.price_history(&share.id)?;
+        let is_there = history.as_ref().is_some_and(|history| {
+            history.source == Some(SourceKind::TwelveData) && history.asked_from <= FIRST_PRICE
+        });
+        if is_there {
+            continue;
+        }
+        let place = format!("{} of {}: {}", place + 1, chosen.len(), share.symbol);
+        let fetches = match twelvedata.daily_prices(share, FIRST_PRICE, last).await {
+            Ok(fetches) => fetches,
+            Err(error) if error.is_about_the_share() => {
+                println!("{place}: {error}");
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let days: usize = fetches.iter().map(|fetch| fetch.bars.len()).sum();
+        let update = PriceUpdate {
+            asked_from: FIRST_PRICE,
+            asked_to: last,
+            wanted_from: None,
+            fetches,
+            other_closes: BTreeMap::new(),
+            disputed: Vec::new(),
+            replace: history.is_some(),
+            rescaled_on: None,
+        };
+        store.save_prices(&share.id, &update)?;
+        println!("{place}: {days} days");
+    }
+    Ok(())
+}
+
+/// Asks the open source for the splits since the first day, which it tells with
+/// the prices of a few days.
+async fn fetch_splits(folder: &Path, dolthub: &DoltHub, chosen: &[Listing]) -> Result<()> {
+    let ids: Vec<ShareId> = chosen.iter().map(|share| share.id.clone()).collect();
+    let to = FIRST_PRICE.saturating_add(14.days());
+    for group in ids.chunks(MOST_SYMBOLS) {
+        let mut tries = 3;
+        let found = loop {
+            tries -= 1;
+            match dolthub
+                .daily_prices(group, FIRST_PRICE, to, &BTreeMap::new())
+                .await
+            {
+                Ok(found) => break found,
+                Err(error) if tries > 0 => println!("splits from {}: {error}", group[0]),
+                Err(error) => return Err(error.into()),
+            }
+        };
+        note_splits(folder, &found.splits)?;
+        println!("the splits of {} and others are there", group[0]);
+    }
+    Ok(())
+}
+
+fn note_splits(folder: &Path, found: &BTreeMap<ShareId, Vec<CountedSplit>>) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("splits.csv"))?;
+    for (share, counted) in found {
+        for split in counted {
+            writeln!(file, "{share},{},{}", split.day, split.factor)?;
+        }
     }
     Ok(())
 }
@@ -181,15 +266,7 @@ async fn fetch_prices(
             }
         };
         tries = 3;
-        let mut splits = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(folder.join("splits.csv"))?;
-        for (share, counted) in &found.splits {
-            for split in counted {
-                writeln!(splits, "{share},{},{}", split.day, split.factor)?;
-            }
-        }
+        note_splits(folder, &found.splits)?;
         for (share, fetches) in found.pages {
             let update = PriceUpdate {
                 asked_from: found.since,
@@ -387,6 +464,7 @@ fn case(store: &Store, company: &Company, day: Date) -> Result<std::result::Resu
         figures: &figures,
         prices: &bars,
         prices_to: Some(day),
+        service: None,
         rescaled_on: known.filter(|split| *split <= day).max(),
         today: day,
         us: Some(UsShare {
@@ -707,6 +785,7 @@ fn reasons(store: &Store) -> Result<()> {
             figures: &figures,
             prices: &bars,
             prices_to: Some(today),
+            service: None,
             rescaled_on: None,
             today,
             us: Some(UsShare {
